@@ -6,7 +6,7 @@
 #define PRISMX_DLL_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
-PRISMX_DLL_EXPORT prismx::HRESULT D3D10CreateDevice1(
+PRISMX_DLL_EXPORT prismx::HRESULT PRISMX_STDCALL D3D10CreateDevice1(
     prismx::IDXGIAdapter* pAdapter,
     uint32_t DriverType,
     void* Software,
@@ -18,7 +18,7 @@ PRISMX_DLL_EXPORT prismx::HRESULT D3D10CreateDevice1(
         pAdapter, DriverType, Software, Flags, HardwareLevel, SDKVersion, ppDevice);
 }
 
-PRISMX_DLL_EXPORT prismx::HRESULT D3D10CreateDeviceAndSwapChain1(
+PRISMX_DLL_EXPORT prismx::HRESULT PRISMX_STDCALL D3D10CreateDeviceAndSwapChain1(
     prismx::IDXGIAdapter* pAdapter,
     uint32_t DriverType,
     void* Software,
@@ -32,7 +32,7 @@ PRISMX_DLL_EXPORT prismx::HRESULT D3D10CreateDeviceAndSwapChain1(
         pAdapter, DriverType, Software, Flags, HardwareLevel, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice);
 }
 
-PRISMX_DLL_EXPORT prismx::HRESULT D3D10CreateDevice(
+PRISMX_DLL_EXPORT prismx::HRESULT PRISMX_STDCALL D3D10CreateDevice(
     prismx::IDXGIAdapter* pAdapter,
     uint32_t DriverType,
     void* Software,
@@ -43,7 +43,7 @@ PRISMX_DLL_EXPORT prismx::HRESULT D3D10CreateDevice(
         pAdapter, DriverType, Software, Flags, SDKVersion, ppDevice);
 }
 
-PRISMX_DLL_EXPORT prismx::HRESULT D3D10CreateBlob(
+PRISMX_DLL_EXPORT prismx::HRESULT PRISMX_STDCALL D3D10CreateBlob(
     size_t NumBytes,
     void** ppBuffer) {
     return prismx::system32::Export_D3DCreateBlob(NumBytes, ppBuffer);

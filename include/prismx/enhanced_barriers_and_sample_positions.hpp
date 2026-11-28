@@ -3760,13 +3760,14 @@ public:
 // 4. Concrete Implementation: Prism3D12GraphicsCommandList7Impl
 // ============================================================================
 
-class Prism3D12GraphicsCommandList7Impl : public ID3D12GraphicsCommandList70 {
+class Prism3D12GraphicsCommandList7Impl : public ID3D12GraphicsCommandList70, public IPrismCommandListExecutable {
 private:
     std::atomic<uint32_t> m_refCount{ 1 };
     ID3D12Device* m_pDevice{ nullptr };
     ID3D12CommandAllocator* m_pAllocator{ nullptr };
     D3D12_COMMAND_LIST_TYPE m_type{ D3D12_COMMAND_LIST_TYPE_DIRECT };
     bool m_isOpen{ true };
+    std::vector<Prism3D12GraphicsCommandListImpl::Command> m_baseCommands;
 
     std::vector<D3D12_SAMPLE_POSITION> m_samplePositions;
     uint32_t m_samplesPerPixel{ 0 };
@@ -6214,6 +6215,7 @@ public:
 
     int32_t Reset(ID3D12CommandAllocator* pAllocator, ID3D12PipelineState*) override {
         m_pAllocator = pAllocator;
+        m_baseCommands.clear();
         m_samplePositions.clear();
         m_samplesPerPixel = 0;
         m_viewInstanceMask = 0;
@@ -6455,12 +6457,37 @@ public:
         m_recordedProgramRecords54.clear();
     }
 
-    void ResourceBarrier(uint32_t, const D3D12_RESOURCE_BARRIER*) override {}
+    void ResourceBarrier(uint32_t NumBarriers, const D3D12_RESOURCE_BARRIER* pBarriers) override {
+        if (!m_isOpen || !pBarriers) return;
+        for (uint32_t i = 0; i < NumBarriers; ++i) {
+            if (pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                Prism3D12GraphicsCommandListImpl::Command cmd{};
+                cmd.type = Prism3D12GraphicsCommandListImpl::CommandType::TransitionBarrier;
+                cmd.barrier = pBarriers[i].Transition;
+                m_baseCommands.push_back(cmd);
+            }
+        }
+    }
     void RSSetViewports(uint32_t, const D3D12_VIEWPORT*) override {}
     void RSSetScissorRects(uint32_t, const D3D12_RECT*) override {}
     void OMSetRenderTargets(uint32_t, const D3D12_CPU_DESCRIPTOR_HANDLE*, int32_t, const D3D12_CPU_DESCRIPTOR_HANDLE*) override {}
-    void ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE, const float[4], uint32_t, const D3D12_RECT*) override {}
-    void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE, uint32_t, float, uint8_t, uint32_t, const D3D12_RECT*) override {}
+    void ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView, const float ColorRGBA[4], uint32_t, const D3D12_RECT*) override {
+        if (!m_isOpen) return;
+        Prism3D12GraphicsCommandListImpl::Command cmd{};
+        cmd.type = Prism3D12GraphicsCommandListImpl::CommandType::ClearRTV;
+        cmd.rtv = RenderTargetView;
+        if (ColorRGBA) std::memcpy(cmd.clearColor, ColorRGBA, sizeof(cmd.clearColor));
+        m_baseCommands.push_back(cmd);
+    }
+    void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView, uint32_t, float Depth, uint8_t Stencil, uint32_t, const D3D12_RECT*) override {
+        if (!m_isOpen) return;
+        Prism3D12GraphicsCommandListImpl::Command cmd{};
+        cmd.type = Prism3D12GraphicsCommandListImpl::CommandType::ClearDSV;
+        cmd.dsv = DepthStencilView;
+        cmd.clearDepth = Depth;
+        cmd.clearStencil = Stencil;
+        m_baseCommands.push_back(cmd);
+    }
     void IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY) override {}
     void IASetVertexBuffers(uint32_t, uint32_t, const D3D12_VERTEX_BUFFER_VIEW*) override {}
     void IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW*) override {}
@@ -6468,6 +6495,26 @@ public:
     void SetPipelineState(ID3D12PipelineState*) override {}
     void DrawInstanced(uint32_t, uint32_t, uint32_t, uint32_t) override {}
     void DrawIndexedInstanced(uint32_t, uint32_t, uint32_t, int32_t, uint32_t) override {}
+
+    bool PrismIsOpen() const noexcept override { return m_isOpen; }
+    uint64_t PrismExecuteRecordedCommands() override {
+        uint64_t executed = static_cast<uint64_t>(m_recordedBarriers.size() + m_recordedWriteBufferImmediates.size());
+        for (const auto& cmd : m_baseCommands) {
+            if (cmd.type == Prism3D12GraphicsCommandListImpl::CommandType::TransitionBarrier) {
+                if (cmd.barrier.pResource) {
+                    if (auto* res = dynamic_cast<Prism3D12ResourceImpl*>(cmd.barrier.pResource)) {
+                        res->SetCurrentState(cmd.barrier.StateAfter);
+                    }
+                }
+            } else if (cmd.type == Prism3D12GraphicsCommandListImpl::CommandType::ClearRTV) {
+                Prism3D12DescriptorHeapImpl::ExecuteClearRTV(cmd.rtv, cmd.clearColor);
+            } else if (cmd.type == Prism3D12GraphicsCommandListImpl::CommandType::ClearDSV) {
+                Prism3D12DescriptorHeapImpl::ExecuteClearDSV(cmd.dsv, cmd.clearDepth, cmd.clearStencil);
+            }
+            ++executed;
+        }
+        return executed;
+    }
 
     // ID3D12GraphicsCommandList1
     void SetSamplePositions(uint32_t NumSamplesPerPixel, uint32_t NumPixels, const D3D12_SAMPLE_POSITION* pSamplePositions) override {

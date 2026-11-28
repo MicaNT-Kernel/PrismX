@@ -982,8 +982,22 @@ public:
         return 0;
     }
 
+    static bool ContainsDescendant(const IDCompositionVisual* root, const IDCompositionVisual* target, uint32_t depth = 0) {
+        if (!root || !target || depth > 256) return false;
+        if (root == target) return true;
+        for (const auto* child : root->GetChildren()) {
+            if (ContainsDescendant(child, target, depth + 1)) return true;
+        }
+        return false;
+    }
+
     int32_t AddVisual(IDCompositionVisual* visual, bool insertAbove, IDCompositionVisual* referenceVisual) override {
         if (!visual) return -2147467261;
+        // Reject self-insertion or cycles in the visual tree (E_INVALIDARG)
+        if (visual == static_cast<IDCompositionVisual*>(this) ||
+            ContainsDescendant(visual, static_cast<IDCompositionVisual*>(this))) {
+            return E_INVALIDARG;
+        }
         visual->AddRef();
 
         if (!referenceVisual) {
@@ -1161,6 +1175,7 @@ public:
 
     int32_t GetFrameStatistics(DCOMPOSITION_FRAME_STATISTICS* statistics) override {
         if (!statistics) return -2147467261;
+        std::lock_guard<std::mutex> lock(m_mutex);
         *statistics = m_frameStats;
         return 0;
     }
@@ -1168,7 +1183,10 @@ public:
     int32_t CreateTargetForHwnd(HWND hwnd, bool, IDCompositionTarget** target) override {
         if (!target) return -2147467261;
         auto* tgt = new MicaDCompositionTargetImpl(hwnd);
-        m_targets.emplace_back(tgt);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_targets.emplace_back(tgt);
+        }
         *target = tgt;
         return 0;
     }
@@ -1233,7 +1251,10 @@ public:
         return 0;
     }
 
-    uint32_t GetCommitCount() const { return m_commitCount; }
+    uint32_t GetCommitCount() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_commitCount;
+    }
     IUnknown* GetRenderingDevice() const { return m_pRenderingDevice.Get(); }
 
 private:
@@ -1306,8 +1327,8 @@ inline int32_t DCompositionCreateSurfaceHandle(
     HANDLE* surfaceHandle
 ) {
     if (!surfaceHandle) return -2147467261;
-    static uint64_t s_nextHandle = 0xD0C00001;
-    *surfaceHandle = reinterpret_cast<HANDLE>(s_nextHandle++);
+    static std::atomic<uint64_t> s_nextHandle{ 0xD0C00001ULL };
+    *surfaceHandle = reinterpret_cast<HANDLE>(s_nextHandle.fetch_add(1, std::memory_order_relaxed));
     return 0;
 }
 

@@ -333,7 +333,15 @@ public:
 
         const auto* base = static_cast<const uint8_t*>(containerData);
         const auto* hdr  = reinterpret_cast<const PrismDxilContainerHeader*>(base);
-        if (hdr->HeaderFourCC != PRISM_DFCC_Container || hdr->ContainerSizeInBytes > containerSize) {
+        if (hdr->HeaderFourCC != PRISM_DFCC_Container ||
+            hdr->ContainerSizeInBytes < sizeof(PrismDxilContainerHeader) ||
+            hdr->ContainerSizeInBytes > containerSize) {
+            return res;
+        }
+
+        const size_t effectiveSize = hdr->ContainerSizeInBytes;
+        const size_t maxParts = (effectiveSize - sizeof(PrismDxilContainerHeader)) / sizeof(uint32_t);
+        if (hdr->PartCount > maxParts) {
             return res;
         }
 
@@ -342,9 +350,11 @@ public:
 
         for (uint32_t i = 0; i < hdr->PartCount; ++i) {
             uint32_t off = offsets[i];
-            if (off + sizeof(PrismDxilPartHeader) > containerSize) return res;
+            if (off > effectiveSize || effectiveSize - off < sizeof(PrismDxilPartHeader)) return res;
             const auto* ph = reinterpret_cast<const PrismDxilPartHeader*>(base + off);
-            const uint8_t* payload = base + off + sizeof(PrismDxilPartHeader);
+            const size_t payloadOffset = static_cast<size_t>(off) + sizeof(PrismDxilPartHeader);
+            if (ph->PartSize > effectiveSize - payloadOffset) return res;
+            const uint8_t* payload = base + payloadOffset;
 
             if (ph->PartFourCC == PRISM_DFCC_FeatureInfo && ph->PartSize >= sizeof(PrismDxilShaderFeatureInfo)) {
                 res.hasSfi0Part  = true;
@@ -363,9 +373,13 @@ public:
                 res.compilerVersionMinor = vers->Minor;
                 res.compilerCommitCount  = vers->CommitCount;
             } else if (ph->PartFourCC == PRISM_DFCC_DXIL && ph->PartSize >= sizeof(PrismDxilProgramHeader)) {
-                res.hasDxilPart = true;
                 const auto* progHdr = reinterpret_cast<const PrismDxilProgramHeader*>(payload);
                 if (progHdr->BitcodeHeader.DxilMagic == PRISM_DFCC_DXIL) {
+                    const size_t maxBitcodeBytes = ph->PartSize - sizeof(PrismDxilProgramHeader);
+                    if (progHdr->BitcodeHeader.BitcodeSize > maxBitcodeBytes) {
+                        return res;
+                    }
+                    res.hasDxilPart = true;
                     res.shaderModelMajor = static_cast<uint8_t>((progHdr->ProgramVersion >> 4) & 0xFu);
                     res.shaderModelMinor = static_cast<uint8_t>(progHdr->ProgramVersion & 0xFu);
                     res.dxilVersionMajor = (progHdr->BitcodeHeader.DxilVersion >> 16) & 0xFFFFu;

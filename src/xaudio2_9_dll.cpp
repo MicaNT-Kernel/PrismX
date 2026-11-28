@@ -12,7 +12,7 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT prismx::HRESULT XAudio2Create(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL XAudio2Create(
     prismx::XAudioDInputCom::IXAudio2** ppXAudio2,
     uint32_t Flags,
     uint32_t XAudio2Processor)
@@ -20,11 +20,11 @@ PRISMX_DLLEXPORT prismx::HRESULT XAudio2Create(
     return prismx::system32::Export_XAudio2Create(ppXAudio2, Flags, XAudio2Processor);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT CreateAudioVolumeMeter(prismx::IUnknown** ppApo) {
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL CreateAudioVolumeMeter(prismx::IUnknown** ppApo) {
     return prismx::system32::Export_CreateAudioVolumeMeter(ppApo);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT CreateAudioReverb(prismx::IUnknown** ppApo) {
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL CreateAudioReverb(prismx::IUnknown** ppApo) {
     return prismx::system32::Export_CreateAudioReverb(ppApo);
 }
 

@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <atomic>
 #include <unordered_map>
 #include "types.hpp"
 #include "dxgi.hpp"
@@ -501,7 +502,7 @@ struct VkDevice_T {
     VkPhysicalDevice physicalDevice{nullptr};
     std::vector<std::unique_ptr<VkQueue_T>> queues;
     std::unordered_map<uint64_t, std::unique_ptr<SwapchainObject>> swapchains;
-    uint64_t nextSwapchainId{1};
+    std::atomic<uint64_t> nextSwapchainId{1};
 };
 
 struct VkPhysicalDevice_T {
@@ -516,7 +517,7 @@ struct VkInstance_T {
     uint32_t apiVersion{VK_API_VERSION_1_3};
     std::vector<std::unique_ptr<VkPhysicalDevice_T>> physicalDevices;
     std::unordered_map<uint64_t, std::unique_ptr<SurfaceObject>> surfaces;
-    uint64_t nextSurfaceId{1};
+    std::atomic<uint64_t> nextSurfaceId{1};
 };
 
 // ============================================================================
@@ -618,7 +619,7 @@ inline VkResult vkEnumeratePhysicalDevices(
         pPhysicalDevices[i] = instance->physicalDevices[i].get();
     }
     *pPhysicalDeviceCount = count;
-    return VK_SUCCESS;
+    return (count < available) ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 inline void vkGetPhysicalDeviceProperties(
@@ -669,11 +670,14 @@ inline void vkGetPhysicalDeviceQueueFamilyProperties(
         return;
     }
 
-    pQueueFamilyProperties[0].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
-    pQueueFamilyProperties[0].queueCount = 16;
-    pQueueFamilyProperties[0].timestampValidBits = 64;
-    pQueueFamilyProperties[0].minImageTransferGranularity = {1, 1};
-    *pQueueFamilyPropertyCount = 1;
+    uint32_t count = std::min(*pQueueFamilyPropertyCount, 1u);
+    if (count >= 1) {
+        pQueueFamilyProperties[0].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+        pQueueFamilyProperties[0].queueCount = 16;
+        pQueueFamilyProperties[0].timestampValidBits = 64;
+        pQueueFamilyProperties[0].minImageTransferGranularity = {1, 1};
+    }
+    *pQueueFamilyPropertyCount = count;
 }
 
 inline void vkGetPhysicalDeviceMemoryProperties(
@@ -763,7 +767,7 @@ inline VkResult vkCreateWin32SurfaceKHR(
     if (!instance || !pCreateInfo || !pSurface) return VK_ERROR_INITIALIZATION_FAILED;
 
     auto surf = std::make_unique<SurfaceObject>();
-    uint64_t sid = instance->nextSurfaceId++;
+    uint64_t sid = instance->nextSurfaceId.fetch_add(1, std::memory_order_relaxed);
     surf->surfaceId = sid;
     surf->hwnd = pCreateInfo->hwnd;
     surf->hinstance = pCreateInfo->hinstance;
@@ -812,15 +816,22 @@ inline VkResult vkGetPhysicalDeviceSurfaceFormatsKHR(
     VkSurfaceFormatKHR* pSurfaceFormats
 ) noexcept {
     if (!pSurfaceFormatCount) return VK_ERROR_INITIALIZATION_FAILED;
+    constexpr VkSurfaceFormatKHR kFormats[2] = {
+        {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+        {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}
+    };
+    constexpr uint32_t kAvailable = 2;
     if (!pSurfaceFormats) {
-        *pSurfaceFormatCount = 2;
+        *pSurfaceFormatCount = kAvailable;
         return VK_SUCCESS;
     }
 
-    pSurfaceFormats[0] = {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
-    pSurfaceFormats[1] = {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
-    *pSurfaceFormatCount = 2;
-    return VK_SUCCESS;
+    uint32_t count = std::min(*pSurfaceFormatCount, kAvailable);
+    for (uint32_t i = 0; i < count; ++i) {
+        pSurfaceFormats[i] = kFormats[i];
+    }
+    *pSurfaceFormatCount = count;
+    return (count < kAvailable) ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 inline VkResult vkGetPhysicalDeviceSurfacePresentModesKHR(
@@ -830,16 +841,23 @@ inline VkResult vkGetPhysicalDeviceSurfacePresentModesKHR(
     VkPresentModeKHR* pPresentModes
 ) noexcept {
     if (!pPresentModeCount) return VK_ERROR_INITIALIZATION_FAILED;
+    constexpr VkPresentModeKHR kModes[3] = {
+        VK_PRESENT_MODE_FIFO_KHR,       // VSync tear-free
+        VK_PRESENT_MODE_MAILBOX_KHR,    // Triple buffering low latency
+        VK_PRESENT_MODE_IMMEDIATE_KHR   // Uncapped
+    };
+    constexpr uint32_t kAvailable = 3;
     if (!pPresentModes) {
-        *pPresentModeCount = 3;
+        *pPresentModeCount = kAvailable;
         return VK_SUCCESS;
     }
 
-    pPresentModes[0] = VK_PRESENT_MODE_FIFO_KHR;       // VSync tear-free
-    pPresentModes[1] = VK_PRESENT_MODE_MAILBOX_KHR;    // Triple buffering low latency
-    pPresentModes[2] = VK_PRESENT_MODE_IMMEDIATE_KHR;  // Uncapped
-    *pPresentModeCount = 3;
-    return VK_SUCCESS;
+    uint32_t count = std::min(*pPresentModeCount, kAvailable);
+    for (uint32_t i = 0; i < count; ++i) {
+        pPresentModes[i] = kModes[i];
+    }
+    *pPresentModeCount = count;
+    return (count < kAvailable) ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 inline VkResult vkCreateSwapchainKHR(
@@ -851,7 +869,7 @@ inline VkResult vkCreateSwapchainKHR(
     if (!device || !pCreateInfo || !pSwapchain) return VK_ERROR_INITIALIZATION_FAILED;
 
     auto sc = std::make_unique<SwapchainObject>();
-    uint64_t scId = device->nextSwapchainId++;
+    uint64_t scId = device->nextSwapchainId.fetch_add(1, std::memory_order_relaxed);
     sc->swapchainId = scId;
     sc->width = pCreateInfo->imageExtent.width ? pCreateInfo->imageExtent.width : 1280;
     sc->height = pCreateInfo->imageExtent.height ? pCreateInfo->imageExtent.height : 720;
@@ -900,7 +918,7 @@ inline VkResult vkGetSwapchainImagesKHR(
         pSwapchainImages[i] = static_cast<VkImage>(i + 1);
     }
     *pSwapchainImageCount = outCount;
-    return VK_SUCCESS;
+    return (outCount < count) ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 inline VkResult vkAcquireNextImageKHR(
@@ -951,8 +969,8 @@ inline VkResult vkCreateCommandPool(
     VkCommandPool* pCommandPool
 ) noexcept {
     if (!pCreateInfo || !pCommandPool) return VK_ERROR_INITIALIZATION_FAILED;
-    static uint64_t s_poolId = 1;
-    *pCommandPool = s_poolId++;
+    static std::atomic<uint64_t> s_poolId{1};
+    *pCommandPool = s_poolId.fetch_add(1, std::memory_order_relaxed);
     return VK_SUCCESS;
 }
 

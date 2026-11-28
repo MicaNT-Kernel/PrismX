@@ -11,6 +11,8 @@
 #include <vector>
 #include <string>
 #include <cmath>
+#include <type_traits>
+#include <limits>
 
 #define PRISMX_TEST(name) \
     std::cout << " [RUN]  " << name << " ... " << std::flush; \
@@ -17016,6 +17018,691 @@ int Test_PrismX_Official_DirectComposition_RigidBody_Architecture() {
     return 0;
 }
 
+// ============================================================================
+// 183. Audit Hardening Regressions (P0/P1 COM ABI, D3D12, Lifetime, Bounds, VM,
+//      Physics M179-182, Audio, DComp, Canvas2D)
+// ============================================================================
+int Test_Audit_Hardening_Regressions() {
+    PRISMX_TEST("Test_Audit_Hardening_Regressions")
+
+    // 1. Canonical 3-slot Windows COM IUnknown ABI & Debug Interfaces
+    static_assert(!std::has_virtual_destructor_v<prismx::IUnknown>,
+                  "IUnknown must have a standard 3-slot COM vtable without a virtual destructor");
+
+    {
+        void* pBad = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEADBEEFULL));
+        HRESULT hrBad = prismx::system32::Export_DXGIGetDebugInterface1(0, prismx::Dxgi16::OFFICIAL_IID_IDXGIFactory7, &pBad);
+        PRISMX_ASSERT(hrBad == prismx::E_NOINTERFACE);
+        PRISMX_ASSERT(pBad == nullptr);
+
+        prismx::ComPtr<prismx::Dxgi16::IDXGIDebug1> dxgiDebug;
+        HRESULT hrOk = prismx::system32::Export_DXGIGetDebugInterface1(0, prismx::Dxgi16::OFFICIAL_IID_IDXGIDebug1, dxgiDebug.PutVoid());
+        PRISMX_ASSERT(hrOk == prismx::S_OK && dxgiDebug.Get() != nullptr);
+        dxgiDebug->EnableLeakTrackingForThread();
+        PRISMX_ASSERT(dxgiDebug->IsLeakTrackingEnabledForThread() == true);
+        PRISMX_ASSERT(dxgiDebug->ReportLiveObjects(prismx::Dxgi16::OFFICIAL_IID_IDXGIDebug1, 0) == prismx::S_OK);
+        dxgiDebug->DisableLeakTrackingForThread();
+        PRISMX_ASSERT(dxgiDebug->IsLeakTrackingEnabledForThread() == false);
+    }
+
+    {
+        void* pBad = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEADBEEFULL));
+        HRESULT hrBad = prismx::D3D12ComAbi::D3D12GetInterfaceAbi(
+            prismx::D3D12ComAbi::OFFICIAL_CLSID_D3D12Debug,
+            prismx::D3D12ComAbi::OFFICIAL_IID_ID3D12Device,
+            &pBad);
+        PRISMX_ASSERT(hrBad == prismx::E_NOINTERFACE);
+        PRISMX_ASSERT(pBad == nullptr);
+
+        prismx::ComPtr<prismx::D3D12ComAbi::ID3D12Debug3> d3dDebug;
+        HRESULT hrOk = prismx::D3D12ComAbi::D3D12GetInterfaceAbi(
+            prismx::D3D12ComAbi::OFFICIAL_CLSID_D3D12Debug,
+            prismx::D3D12ComAbi::OFFICIAL_IID_ID3D12Debug3,
+            d3dDebug.PutVoid());
+        PRISMX_ASSERT(hrOk == prismx::S_OK && d3dDebug.Get() != nullptr);
+        d3dDebug->EnableDebugLayer();
+        d3dDebug->SetEnableGPUBasedValidation(true);
+        d3dDebug->SetEnableSynchronizedCommandQueueValidation(true);
+    }
+
+    // 2. D3D12 Real ClearRTV/ClearDSV, Descriptor Heap Increment, ClearState & Polymorphic ExecuteCommandLists
+    {
+        prismx::ComPtr<prismx::ID3D12Device> device;
+        PRISMX_ASSERT(prismx::D3D12CreateDevice(nullptr, prismx::D3D_FEATURE_LEVEL_12_0, prismx::IID_ID3D12Device, device.PutVoid()) == 0);
+
+        prismx::D3D12_COMMAND_QUEUE_DESC qDesc{};
+        prismx::ComPtr<prismx::ID3D12CommandQueue> queue;
+        PRISMX_ASSERT(device->CreateCommandQueue(&qDesc, prismx::IID_ID3D12CommandQueue, queue.PutVoid()) == 0);
+
+        prismx::ComPtr<prismx::ID3D12CommandAllocator> alloc;
+        PRISMX_ASSERT(device->CreateCommandAllocator(prismx::D3D12_COMMAND_LIST_TYPE_DIRECT, prismx::IID_ID3D12CommandAllocator, alloc.PutVoid()) == 0);
+
+        prismx::D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+        rtvHeapDesc.Type = prismx::D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rtvHeapDesc.NumDescriptors = 4;
+        prismx::ComPtr<prismx::ID3D12DescriptorHeap> rtvHeap;
+        PRISMX_ASSERT(device->CreateDescriptorHeap(&rtvHeapDesc, prismx::IID_ID3D12DescriptorHeap, rtvHeap.PutVoid()) == 0);
+
+        prismx::D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{};
+        dsvHeapDesc.Type = prismx::D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        dsvHeapDesc.NumDescriptors = 2;
+        prismx::ComPtr<prismx::ID3D12DescriptorHeap> dsvHeap;
+        PRISMX_ASSERT(device->CreateDescriptorHeap(&dsvHeapDesc, prismx::IID_ID3D12DescriptorHeap, dsvHeap.PutVoid()) == 0);
+
+        auto* devImpl = static_cast<prismx::Prism3D12DeviceImpl*>(device.Get());
+        uint32_t rtvInc = devImpl->GetDescriptorHandleIncrementSize(prismx::D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        PRISMX_ASSERT(rtvInc == sizeof(prismx::Prism3D12DescriptorHeapImpl::DescriptorEntry));
+        PRISMX_ASSERT(rtvInc == 32u);
+
+        prismx::D3D12_HEAP_PROPERTIES heapProps{};
+        prismx::D3D12_RESOURCE_DESC texDesc{};
+        texDesc.Dimension = prismx::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        texDesc.Width = 8;
+        texDesc.Height = 8;
+        texDesc.DepthOrArraySize = 1;
+        texDesc.MipLevels = 1;
+        texDesc.Format = prismx::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        prismx::ComPtr<prismx::ID3D12Resource> rt0, rt1, rt2, rt3, dsvRes;
+        PRISMX_ASSERT(device->CreateCommittedResource(&heapProps, 0, &texDesc, prismx::D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, prismx::IID_ID3D12Resource, rt0.PutVoid()) == 0);
+        PRISMX_ASSERT(device->CreateCommittedResource(&heapProps, 0, &texDesc, prismx::D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, prismx::IID_ID3D12Resource, rt1.PutVoid()) == 0);
+        PRISMX_ASSERT(device->CreateCommittedResource(&heapProps, 0, &texDesc, prismx::D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, prismx::IID_ID3D12Resource, rt2.PutVoid()) == 0);
+        PRISMX_ASSERT(device->CreateCommittedResource(&heapProps, 0, &texDesc, prismx::D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, prismx::IID_ID3D12Resource, rt3.PutVoid()) == 0);
+
+        prismx::D3D12_RESOURCE_DESC dsvDesc = texDesc;
+        dsvDesc.Format = prismx::DXGI_FORMAT_D32_FLOAT;
+        PRISMX_ASSERT(device->CreateCommittedResource(&heapProps, 0, &dsvDesc, prismx::D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, prismx::IID_ID3D12Resource, dsvRes.PutVoid()) == 0);
+
+        prismx::D3D12_CPU_DESCRIPTOR_HANDLE rtvBase = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        prismx::D3D12_CPU_DESCRIPTOR_HANDLE hRtv0{ rtvBase.ptr + 0 * rtvInc };
+        prismx::D3D12_CPU_DESCRIPTOR_HANDLE hRtv1{ rtvBase.ptr + 1 * rtvInc };
+        prismx::D3D12_CPU_DESCRIPTOR_HANDLE hRtv2{ rtvBase.ptr + 2 * rtvInc };
+        prismx::D3D12_CPU_DESCRIPTOR_HANDLE hRtv3{ rtvBase.ptr + 3 * rtvInc };
+        prismx::D3D12_CPU_DESCRIPTOR_HANDLE hDsv0 = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+
+        device->CreateRenderTargetView(rt0.Get(), nullptr, hRtv0);
+        device->CreateRenderTargetView(rt1.Get(), nullptr, hRtv1);
+        device->CreateRenderTargetView(rt2.Get(), nullptr, hRtv2);
+        device->CreateRenderTargetView(rt3.Get(), nullptr, hRtv3);
+        device->CreateDepthStencilView(dsvRes.Get(), nullptr, hDsv0);
+
+        // Standard GraphicsCommandList: ClearState must preserve recorded commands
+        prismx::ComPtr<prismx::ID3D12GraphicsCommandList> cmdList;
+        PRISMX_ASSERT(device->CreateCommandList(0, prismx::D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, prismx::IID_ID3D12GraphicsCommandList, cmdList.PutVoid()) == 0);
+        const float red[4]   = { 1.0f, 0.0f, 0.0f, 1.0f };
+        const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+        const float blue[4]  = { 0.0f, 0.0f, 1.0f, 1.0f };
+        const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+        cmdList->ClearRenderTargetView(hRtv0, red, 0, nullptr);
+        cmdList->ClearRenderTargetView(hRtv1, green, 0, nullptr);
+        cmdList->ClearRenderTargetView(prismx::D3D12_CPU_DESCRIPTOR_HANDLE{ 0x1000 }, white, 0, nullptr); // Dummy handle safety
+        cmdList->ClearDepthStencilView(hDsv0, 1, 0.25f, 0, 0, nullptr);
+        cmdList->ClearState(nullptr); // Must NOT wipe recorded ClearRTV/ClearDSV commands
+        PRISMX_ASSERT(cmdList->Close() == 0);
+
+        // Polymorphic Raytracing CommandList4 & EnhancedBarriers CommandList7 submitted together
+        prismx::ComPtr<prismx::Prism3D12GraphicsCommandListRaytracingImpl> rtCmdList;
+        rtCmdList.Attach(new prismx::Prism3D12GraphicsCommandListRaytracingImpl(device.Get(), prismx::D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get()));
+        rtCmdList->ClearRenderTargetView(hRtv2, blue, 0, nullptr);
+        PRISMX_ASSERT(rtCmdList->Close() == 0);
+
+        prismx::ComPtr<prismx::Prism3D12GraphicsCommandList7Impl> cl7;
+        cl7.Attach(new prismx::Prism3D12GraphicsCommandList7Impl(device.Get(), prismx::D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get()));
+        cl7->ClearRenderTargetView(hRtv3, white, 0, nullptr);
+        PRISMX_ASSERT(cl7->Close() == 0);
+
+        prismx::ID3D12CommandList* polyLists[3] = { cmdList.Get(), rtCmdList.Get(), cl7.Get() };
+        queue->ExecuteCommandLists(3, polyLists);
+
+        auto readPixel0 = [](prismx::ID3D12Resource* res) -> uint32_t {
+            void* ptr = nullptr;
+            if (res->Map(0, nullptr, &ptr) != 0 || !ptr) return 0;
+            uint32_t px = *reinterpret_cast<const uint32_t*>(ptr);
+            res->Unmap(0, nullptr);
+            return px;
+        };
+        auto readDepth0 = [](prismx::ID3D12Resource* res) -> float {
+            void* ptr = nullptr;
+            if (res->Map(0, nullptr, &ptr) != 0 || !ptr) return -1.0f;
+            float d = *reinterpret_cast<const float*>(ptr);
+            res->Unmap(0, nullptr);
+            return d;
+        };
+
+        // BGRA8 layout: 0xAARRGGBB
+        PRISMX_ASSERT(readPixel0(rt0.Get()) == 0xFFFF0000u);
+        PRISMX_ASSERT(readPixel0(rt1.Get()) == 0xFF00FF00u);
+        PRISMX_ASSERT(readPixel0(rt2.Get()) == 0xFF0000FFu);
+        PRISMX_ASSERT(readPixel0(rt3.Get()) == 0xFFFFFFFFu);
+        PRISMX_ASSERT(std::abs(readDepth0(dsvRes.Get()) - 0.25f) < 1e-5f);
+    }
+
+    // 3. Memory Lifetime Fixes (DesktopDuplication, AsyncCommandsFallback, DStorage singleton, DXGI GetParent, D3D11 SRV)
+    {
+        prismx::desktop_duplication::DirectCompositionDesktopDuplicationEngine dupEngine;
+        auto dup = dupEngine.CreateDuplicationSession();
+        PRISMX_ASSERT(dup.Get() != nullptr);
+        dupEngine.BroadcastCapturedFrame({}, {}, { 10, 10 }, true, {});
+        prismx::desktop_duplication::DXGI_OUTDUPL_FRAME_INFO fi{};
+        prismx::IUnknown* frameRes = nullptr;
+        PRISMX_ASSERT(dup->AcquireNextFrame(16, &fi, reinterpret_cast<void**>(&frameRes)) == 0);
+        PRISMX_ASSERT(frameRes != nullptr);
+        prismx::IUnknown* qiUnk = nullptr;
+        PRISMX_ASSERT(frameRes->QueryInterface(prismx::IID_IUnknown, reinterpret_cast<void**>(&qiUnk)) == prismx::S_OK);
+        PRISMX_ASSERT(qiUnk == frameRes);
+        qiUnk->Release();
+        frameRes->Release();
+        PRISMX_ASSERT(dup->ReleaseFrame() == 0);
+    }
+
+    {
+        prismx::ComPtr<prismx::D3D12ComAbi::ID3D12DeviceFactory> factory;
+        PRISMX_ASSERT(prismx::D3D12ComAbi::D3D12GetInterfaceAbi(
+            prismx::D3D12ComAbi::OFFICIAL_CLSID_D3D12DeviceFactory,
+            prismx::D3D12ComAbi::OFFICIAL_IID_ID3D12DeviceFactory,
+            factory.PutVoid()) == prismx::S_OK);
+        prismx::ComPtr<prismx::D3D12ComAbi::ID3D12AsyncCommandsFallback> fallback;
+        PRISMX_ASSERT(factory->GetConfigurationInterface(
+            prismx::D3D12ComAbi::OFFICIAL_CLSID_D3D12AsyncCommandsFallback,
+            prismx::D3D12ComAbi::OFFICIAL_IID_ID3D12AsyncCommandsFallback,
+            fallback.PutVoid()) == prismx::S_OK);
+        // Destroy caller's factory handle; fallback must keep parent alive (no UAF)
+        factory.Reset();
+        PRISMX_ASSERT(fallback->SetFallbackLayerEnabled(1) == prismx::S_OK);
+        PRISMX_ASSERT(fallback->GetFallbackLayerEnabled() == 1);
+    }
+
+    {
+        prismx::IDStorageFactory* dsFactory = nullptr;
+        PRISMX_ASSERT(prismx::DStorageGetFactory(prismx::IID_IDStorageFactory, reinterpret_cast<void**>(&dsFactory)) == prismx::S_OK);
+        PRISMX_ASSERT(dsFactory != nullptr);
+        // Repeated Release() on singleton must never delete static storage
+        dsFactory->Release();
+        dsFactory->Release();
+        dsFactory->Release();
+
+        prismx::IDStorageCustomDecompressionQueue* customQ = nullptr;
+        PRISMX_ASSERT(dsFactory->QueryInterface(prismx::IID_IDStorageCustomDecompressionQueue, reinterpret_cast<void**>(&customQ)) == prismx::S_OK);
+        PRISMX_ASSERT(customQ != nullptr);
+        customQ->Release();
+        // Second QI must still succeed without double-free
+        PRISMX_ASSERT(dsFactory->QueryInterface(prismx::IID_IDStorageCustomDecompressionQueue, reinterpret_cast<void**>(&customQ)) == prismx::S_OK);
+        PRISMX_ASSERT(customQ != nullptr);
+        customQ->Release();
+
+        // DirectStorage OOB destination offset safety
+        prismx::ComPtr<prismx::ID3D12Device> dsDev;
+        PRISMX_ASSERT(prismx::D3D12CreateDevice(nullptr, prismx::D3D_FEATURE_LEVEL_12_0, prismx::IID_ID3D12Device, dsDev.PutVoid()) == 0);
+        prismx::DSTORAGE_QUEUE_DESC dsQDesc{};
+        dsQDesc.Device = dsDev.Get();
+        dsQDesc.SourceType = prismx::DSTORAGE_REQUEST_SOURCE_MEMORY;
+        dsQDesc.Capacity = prismx::DSTORAGE_MIN_QUEUE_CAPACITY;
+        prismx::ComPtr<prismx::IDStorageQueue> dsQueue;
+        PRISMX_ASSERT(dsFactory->CreateQueue(&dsQDesc, prismx::IID_IDStorageQueue, dsQueue.PutVoid()) == prismx::S_OK);
+
+        prismx::D3D12_HEAP_PROPERTIES hp{};
+        prismx::D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = prismx::D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 16; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        prismx::ComPtr<prismx::ID3D12Resource> smallBuf;
+        PRISMX_ASSERT(dsDev->CreateCommittedResource(&hp, 0, &rd, prismx::D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, prismx::IID_ID3D12Resource, smallBuf.PutVoid()) == 0);
+
+        uint8_t srcPayload[64]{};
+        std::memset(srcPayload, 0xAB, sizeof(srcPayload));
+        prismx::DSTORAGE_REQUEST req{};
+        req.Options.SourceType = prismx::DSTORAGE_REQUEST_SOURCE_MEMORY;
+        req.Options.DestinationType = prismx::DSTORAGE_REQUEST_DESTINATION_BUFFER;
+        req.Source.Memory.Source = srcPayload;
+        req.Source.Memory.Size = sizeof(srcPayload);
+        req.Destination.Buffer.Resource = smallBuf.Get();
+        req.Destination.Buffer.Offset = 32; // Beyond 16-byte buffer! Must not write OOB
+        req.Destination.Buffer.Size = sizeof(srcPayload);
+        req.UncompressedSize = sizeof(srcPayload);
+        dsQueue->EnqueueRequest(&req);
+        dsQueue->Submit();
+    }
+
+    {
+        prismx::ComPtr<prismx::IDXGIFactory> dxgiFactory;
+        PRISMX_ASSERT(prismx::CreateDXGIFactory(prismx::IID_IDXGIFactory, dxgiFactory.PutVoid()) == 0);
+        void* parentPtr = reinterpret_cast<void*>(static_cast<uintptr_t>(0xCAFEBABEULL));
+        PRISMX_ASSERT(dxgiFactory->GetParent(prismx::IID_IUnknown, &parentPtr) == prismx::E_NOINTERFACE);
+        PRISMX_ASSERT(parentPtr == nullptr);
+
+        prismx::ComPtr<prismx::IDXGIAdapter> adapter;
+        PRISMX_ASSERT(dxgiFactory->EnumAdapters(0, adapter.Put()) == 0);
+        parentPtr = reinterpret_cast<void*>(static_cast<uintptr_t>(0xCAFEBABEULL));
+        PRISMX_ASSERT(adapter->GetParent(prismx::IID_IUnknown, &parentPtr) == prismx::E_NOINTERFACE);
+        PRISMX_ASSERT(parentPtr == nullptr);
+
+        prismx::ComPtr<prismx::IDXGIOutput> output;
+        PRISMX_ASSERT(adapter->EnumOutputs(0, output.Put()) == 0);
+        parentPtr = reinterpret_cast<void*>(static_cast<uintptr_t>(0xCAFEBABEULL));
+        PRISMX_ASSERT(output->GetParent(prismx::IID_IUnknown, &parentPtr) == prismx::E_NOINTERFACE);
+        PRISMX_ASSERT(parentPtr == nullptr);
+
+        // DXGI GetDisplayModeList capacity clamping
+        prismx::DXGI_MODE_DESC modes[2]{};
+        modes[1].Width = 0x1337u;
+        uint32_t reqCount = 1;
+        int32_t modeHr = output->GetDisplayModeList(prismx::DXGI_FORMAT_B8G8R8A8_UNORM, 0, &reqCount, modes);
+        PRISMX_ASSERT(modeHr == prismx::DXGI_ERROR_MORE_DATA);
+        PRISMX_ASSERT(reqCount == 1);
+        PRISMX_ASSERT(modes[1].Width == 0x1337u); // Sentinel must not be overwritten!
+    }
+
+    {
+        // D3D11 SRV retains Texture2D alive after caller releases texture + format-aware bpp + OOB/near-plane guards
+        prismx::ComPtr<prismx::ID3D11Device> dev;
+        prismx::ComPtr<prismx::ID3D11DeviceContext> ctx;
+        PRISMX_ASSERT(prismx::D3D11CreateDevice(nullptr, prismx::D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, 7, dev.Put(), nullptr, ctx.Put()) == 0);
+
+        uint32_t texPx[4] = { 0xFF112233u, 0xFF445566u, 0xFF778899u, 0xFFAABBCCu };
+        prismx::D3D11_TEXTURE2D_DESC td{};
+        td.Width = 2; td.Height = 2; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = prismx::DXGI_FORMAT_B8G8R8A8_UNORM;
+        prismx::D3D11_SUBRESOURCE_DATA sd{ texPx, 8, 16 };
+        prismx::ID3D11Texture2D* rawTex = nullptr;
+        PRISMX_ASSERT(dev->CreateTexture2D(&td, &sd, &rawTex) == 0);
+        prismx::ComPtr<prismx::ID3D11ShaderResourceView> srv;
+        PRISMX_ASSERT(dev->CreateShaderResourceView(rawTex, nullptr, srv.Put()) == 0);
+        rawTex->Release(); // Caller drops ref; SRV must keep texture alive!
+
+        auto* srvImpl = static_cast<prismx::Prism3DShaderResourceViewImpl*>(srv.Get());
+        PRISMX_ASSERT(srvImpl->GetTexture() != nullptr);
+        PRISMX_ASSERT(srvImpl->GetTexture()->Sample(0.0f, 0.0f) == 0xFF112233u);
+
+        // Format-aware 2-bpp texture (R16_UINT)
+        uint16_t r16Data[4] = { 0x1000, 0x2000, 0x3000, 0x4000 };
+        prismx::D3D11_TEXTURE2D_DESC td16 = td;
+        td16.Format = prismx::DXGI_FORMAT_R16_UINT;
+        prismx::D3D11_SUBRESOURCE_DATA sd16{ r16Data, 4, 8 };
+        prismx::ComPtr<prismx::ID3D11Texture2D> tex16;
+        PRISMX_ASSERT(dev->CreateTexture2D(&td16, &sd16, tex16.Put()) == 0);
+        auto* tex16Impl = static_cast<prismx::Prism3DTexture2DImpl*>(tex16.Get());
+        PRISMX_ASSERT(tex16Impl->GetBytesPerPixel() == 2);
+        PRISMX_ASSERT(tex16Impl->GetRawSize() == 8);
+
+        // Near-plane clipping & OOB VB/IB safety
+        prismx::ComPtr<prismx::PrismXSurfaceImpl> surf;
+        surf.Attach(new prismx::PrismXSurfaceImpl(32, 32, prismx::DXGI_FORMAT_B8G8R8A8_UNORM));
+        prismx::ComPtr<prismx::ID3D11RenderTargetView> rtv;
+        PRISMX_ASSERT(dev->CreateRenderTargetView(reinterpret_cast<prismx::ID3D11Resource*>(surf.Get()), nullptr, rtv.Put()) == 0);
+        prismx::ID3D11RenderTargetView* rtvs[1] = { rtv.Get() };
+        ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        prismx::D3D11_VIEWPORT vp{ 0, 0, 32, 32, 0.0f, 1.0f };
+        ctx->RSSetViewports(1, &vp);
+        const float black[4] = { 0, 0, 0, 1 };
+        ctx->ClearRenderTargetView(rtv.Get(), black);
+
+        prismx::VertexPositionColor verts[3] = {
+            { -0.5f, -0.5f, 0.0f, 1, 0, 0, 1 },
+            {  0.5f, -0.5f, 0.0f, 0, 1, 0, 1 },
+            {  0.0f,  0.5f, 0.0f, 0, 0, 1, 1 }
+        };
+        prismx::D3D11_BUFFER_DESC vbd{ sizeof(verts), prismx::D3D11_USAGE_DEFAULT, prismx::D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+        prismx::D3D11_SUBRESOURCE_DATA vbs{ verts, 0, 0 };
+        prismx::ComPtr<prismx::ID3D11Buffer> vb;
+        PRISMX_ASSERT(dev->CreateBuffer(&vbd, &vbs, vb.Put()) == 0);
+        prismx::ID3D11Buffer* vbsArr[1] = { vb.Get() };
+        uint32_t stride = sizeof(prismx::VertexPositionColor), offset = 0;
+        ctx->IASetVertexBuffers(0, 1, vbsArr, &stride, &offset);
+        ctx->IASetPrimitiveTopology(prismx::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        // Matrix that sends w = -1 (behind camera) -> must be rejected cleanly
+        prismx::Matrix4x4 negW = prismx::Matrix4x4::Identity();
+        negW.m[3][3] = -1.0f;
+        prismx::D3D11_BUFFER_DESC cbd{ sizeof(negW), prismx::D3D11_USAGE_DEFAULT, prismx::D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+        prismx::D3D11_SUBRESOURCE_DATA cbs{ &negW, 0, 0 };
+        prismx::ComPtr<prismx::ID3D11Buffer> cb;
+        PRISMX_ASSERT(dev->CreateBuffer(&cbd, &cbs, cb.Put()) == 0);
+        prismx::ID3D11Buffer* cbsArr[1] = { cb.Get() };
+        ctx->VSSetConstantBuffers(0, 1, cbsArr);
+        ctx->Draw(3, 0);
+        // Also test wildly OOB draw count (must safely skip out-of-range vertices)
+        ctx->Draw(300, 100);
+        const uint32_t* px = reinterpret_cast<const uint32_t*>(surf->GetRawData());
+        PRISMX_ASSERT(px[16 * 32 + 16] == 0xFF000000u);
+    }
+
+    // 4. Vulkan count clamping, DirectML grouped Conv2D, DXIL corrupt container, UEFI GOP stride, ShaderVM
+    {
+        prismx::VkInstanceCreateInfo ici{};
+        prismx::VkInstance inst = nullptr;
+        PRISMX_ASSERT(prismx::vkCreateInstance(&ici, nullptr, &inst) == prismx::VK_SUCCESS);
+        uint32_t devCount = 1;
+        prismx::VkPhysicalDevice phys = nullptr;
+        PRISMX_ASSERT(prismx::vkEnumeratePhysicalDevices(inst, &devCount, &phys) == prismx::VK_SUCCESS);
+
+        prismx::VkSurfaceFormatKHR fmts[2]{};
+        fmts[1].format = static_cast<prismx::VkFormat>(0x7777);
+        uint32_t fmtCount = 1;
+        PRISMX_ASSERT(prismx::vkGetPhysicalDeviceSurfaceFormatsKHR(phys, 1, &fmtCount, fmts) == prismx::VK_INCOMPLETE);
+        PRISMX_ASSERT(fmtCount == 1);
+        PRISMX_ASSERT(fmts[1].format == static_cast<prismx::VkFormat>(0x7777));
+
+        prismx::VkPresentModeKHR pmodes[2]{};
+        pmodes[1] = static_cast<prismx::VkPresentModeKHR>(0x5555);
+        uint32_t pmCount = 1;
+        PRISMX_ASSERT(prismx::vkGetPhysicalDeviceSurfacePresentModesKHR(phys, 1, &pmCount, pmodes) == prismx::VK_INCOMPLETE);
+        PRISMX_ASSERT(pmCount == 1);
+        PRISMX_ASSERT(pmodes[1] == static_cast<prismx::VkPresentModeKHR>(0x5555));
+        prismx::vkDestroyInstance(inst, nullptr);
+    }
+
+    {
+        // DirectML Grouped Conv2D (groupCount = 2)
+        prismx::ComPtr<prismx::ID3D12Device> d3d12Dev;
+        PRISMX_ASSERT(prismx::D3D12CreateDevice(nullptr, prismx::D3D_FEATURE_LEVEL_12_0, prismx::IID_ID3D12Device, d3d12Dev.PutVoid()) == 0);
+        prismx::ComPtr<prismx::IDMLDevice> dmlDev;
+        PRISMX_ASSERT(prismx::DMLCreateDevice(d3d12Dev.Get(), prismx::DML_CREATE_DEVICE_FLAGS::NONE, prismx::IID_IDMLDevice, dmlDev.PutVoid()) == prismx::S_OK);
+
+        uint32_t inSizes[4]  = { 1, 2, 2, 2 }; // C_in = 2
+        uint32_t fltSizes[4] = { 2, 1, 1, 1 }; // M_out = 2, C_in/groups = 1
+        uint32_t outSizes[4] = { 1, 2, 2, 2 };
+        prismx::DML_BUFFER_TENSOR_DESC inTD{ prismx::DML_TENSOR_DATA_TYPE::FLOAT32, prismx::DML_TENSOR_FLAGS::NONE, 4, inSizes, nullptr, 8 * sizeof(float), 0 };
+        prismx::DML_BUFFER_TENSOR_DESC fltTD{ prismx::DML_TENSOR_DATA_TYPE::FLOAT32, prismx::DML_TENSOR_FLAGS::NONE, 4, fltSizes, nullptr, 2 * sizeof(float), 0 };
+        prismx::DML_BUFFER_TENSOR_DESC outTD{ prismx::DML_TENSOR_DATA_TYPE::FLOAT32, prismx::DML_TENSOR_FLAGS::NONE, 4, outSizes, nullptr, 8 * sizeof(float), 0 };
+        prismx::DML_TENSOR_DESC inT{ prismx::DML_TENSOR_TYPE::BUFFER, &inTD };
+        prismx::DML_TENSOR_DESC fltT{ prismx::DML_TENSOR_TYPE::BUFFER, &fltTD };
+        prismx::DML_TENSOR_DESC outT{ prismx::DML_TENSOR_TYPE::BUFFER, &outTD };
+
+        uint32_t strides[2] = { 1, 1 }, dilations[2] = { 1, 1 }, startPad[2] = { 0, 0 }, endPad[2] = { 0, 0 }, outPad[2] = { 0, 0 };
+        prismx::DML_CONVOLUTION_OPERATOR_DESC convDesc{};
+        convDesc.InputTensor = &inT;
+        convDesc.FilterTensor = &fltT;
+        convDesc.OutputTensor = &outT;
+        convDesc.DimensionCount = 2;
+        convDesc.Strides = strides;
+        convDesc.Dilations = dilations;
+        convDesc.StartPadding = startPad;
+        convDesc.EndPadding = endPad;
+        convDesc.OutputPadding = outPad;
+        convDesc.GroupCount = 2;
+
+        prismx::DML_OPERATOR_DESC opDesc{ prismx::DML_OPERATOR_TYPE::CONVOLUTION, &convDesc };
+        prismx::ComPtr<prismx::IDMLOperator> op;
+        PRISMX_ASSERT(dmlDev->CreateOperator(&opDesc, prismx::IID_IDMLOperator, op.PutVoid()) == prismx::S_OK);
+        prismx::ComPtr<prismx::IDMLCompiledOperator> compOp;
+        PRISMX_ASSERT(dmlDev->CompileOperator(op.Get(), prismx::DML_EXECUTION_FLAGS::NONE, prismx::IID_IDMLCompiledOperator, compOp.PutVoid()) == prismx::S_OK);
+
+        auto makeBuf = [&](const std::vector<float>& vals) -> prismx::ComPtr<prismx::ID3D12Resource> {
+            prismx::D3D12_HEAP_PROPERTIES hp{};
+            prismx::D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = prismx::D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = vals.size() * sizeof(float);
+            rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            prismx::ComPtr<prismx::ID3D12Resource> r;
+            d3d12Dev->CreateCommittedResource(&hp, 0, &rd, prismx::D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, prismx::IID_ID3D12Resource, r.PutVoid());
+            void* p = nullptr;
+            r->Map(0, nullptr, &p);
+            std::memcpy(p, vals.data(), vals.size() * sizeof(float));
+            r->Unmap(0, nullptr);
+            return r;
+        };
+
+        auto inBuf  = makeBuf({ 1.f, 2.f, 3.f, 4.f, 10.f, 20.f, 30.f, 40.f });
+        auto fltBuf = makeBuf({ 2.f, 3.f });
+        auto outBuf = makeBuf({ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f });
+
+        prismx::DML_BINDING_TABLE_DESC btDesc{ compOp.Get(), {}, {}, 0 };
+        prismx::ComPtr<prismx::IDMLBindingTable> bt;
+        PRISMX_ASSERT(dmlDev->CreateBindingTable(&btDesc, prismx::IID_IDMLBindingTable, bt.PutVoid()) == prismx::S_OK);
+        prismx::DML_BUFFER_BINDING inB0{ inBuf.Get(), 0, 8 * sizeof(float) };
+        prismx::DML_BUFFER_BINDING inB1{ fltBuf.Get(), 0, 2 * sizeof(float) };
+        prismx::DML_BINDING_DESC ins[2] = {
+            { prismx::DML_BINDING_TYPE::BUFFER, &inB0 },
+            { prismx::DML_BINDING_TYPE::BUFFER, &inB1 }
+        };
+        prismx::DML_BUFFER_BINDING outB{ outBuf.Get(), 0, 8 * sizeof(float) };
+        prismx::DML_BINDING_DESC outBD{ prismx::DML_BINDING_TYPE::BUFFER, &outB };
+        bt->BindInputs(2, ins);
+        bt->BindOutputs(1, &outBD);
+
+        prismx::ComPtr<prismx::IDMLCommandRecorder> rec;
+        PRISMX_ASSERT(dmlDev->CreateCommandRecorder(prismx::IID_IDMLCommandRecorder, rec.PutVoid()) == prismx::S_OK);
+        rec->RecordDispatch(nullptr, compOp.Get(), bt.Get());
+
+        void* outP = nullptr;
+        outBuf->Map(0, nullptr, &outP);
+        const float* outF = reinterpret_cast<const float*>(outP);
+        PRISMX_ASSERT(std::abs(outF[0] - 2.0f) < 1e-4f);
+        PRISMX_ASSERT(std::abs(outF[3] - 8.0f) < 1e-4f);
+        PRISMX_ASSERT(std::abs(outF[4] - 30.0f) < 1e-4f);
+        PRISMX_ASSERT(std::abs(outF[7] - 120.0f) < 1e-4f);
+        outBuf->Unmap(0, nullptr);
+    }
+
+    {
+        // DXIL corrupt container rejection
+        std::vector<prismx::ShaderCompiler::PrismDxilInstruction> ops = {
+            { prismx::ShaderCompiler::PrismHlslIntrinsicOp::IOP_WaveActiveSum, 0, 0, 0 }
+        };
+        auto validBuf = prismx::ShaderCompiler::PrismWave32ShaderVM::BuildSm69DxilContainer(5u, 6, 9, 0x1ULL, ops);
+        auto validRes = prismx::ShaderCompiler::PrismWave32ShaderVM::ParseAndExecuteWave32Simd(validBuf.data(), validBuf.size());
+        PRISMX_ASSERT(validRes.dxilContainerValid == true);
+
+        // Corrupt PartCount to huge value
+        auto badParts = validBuf;
+        reinterpret_cast<prismx::ShaderCompiler::PrismDxilContainerHeader*>(badParts.data())->PartCount = 0x00FFFFFFu;
+        auto badRes1 = prismx::ShaderCompiler::PrismWave32ShaderVM::ParseAndExecuteWave32Simd(badParts.data(), badParts.size());
+        PRISMX_ASSERT(badRes1.dxilContainerValid == false);
+
+        // Corrupt BitcodeSize inside DXIL part to overflow container
+        auto badBitcode = validBuf;
+        auto* hdr = reinterpret_cast<prismx::ShaderCompiler::PrismDxilContainerHeader*>(badBitcode.data());
+        auto* offsets = reinterpret_cast<uint32_t*>(badBitcode.data() + sizeof(prismx::ShaderCompiler::PrismDxilContainerHeader));
+        uint32_t dxilOff = offsets[hdr->PartCount - 1];
+        auto* progHdr = reinterpret_cast<prismx::ShaderCompiler::PrismDxilProgramHeader*>(badBitcode.data() + dxilOff + sizeof(prismx::ShaderCompiler::PrismDxilPartHeader));
+        progHdr->BitcodeHeader.BitcodeSize = 0x7FFFFFFFu;
+        auto badRes2 = prismx::ShaderCompiler::PrismWave32ShaderVM::ParseAndExecuteWave32Simd(badBitcode.data(), badBitcode.size());
+        PRISMX_ASSERT(badRes2.dxilContainerValid == false);
+    }
+
+    {
+        // UEFI GOP padded stride & undersized framebuffer guard
+        prismx::PRISMX_UEFI_FRAMEBUFFER_DESCRIPTOR fbDesc{};
+        fbDesc.ModeInfo.HorizontalResolution = 8;
+        fbDesc.ModeInfo.VerticalResolution = 4;
+        fbDesc.ModeInfo.PixelsPerScanLine = 16; // Padded stride > width
+        fbDesc.FrameBufferSize = 16ULL * 4ULL * 4ULL;
+        prismx::UefiGopHandoverEngine gop(fbDesc);
+        gop.RenderBootSplash(2, 1, 100, 100, 0xFF00AAFFu); // OOB rect clamped cleanly
+        prismx::PRISMX_DISPLAY_TIMING_CONFIG dtcCfg{};
+        prismx::DisplayTimingController dtc(dtcCfg);
+        std::vector<uint32_t> migrated;
+        PRISMX_ASSERT(gop.MigrateToWddm32(dtc, migrated) == true);
+        PRISMX_ASSERT(migrated.size() == 32);
+        PRISMX_ASSERT(migrated[1 * 8 + 2] == 0xFF00AAFFu);
+
+        fbDesc.FrameBufferSize = 16; // Too small for 8x4x4
+        prismx::UefiGopHandoverEngine badGop(fbDesc);
+        PRISMX_ASSERT(badGop.MigrateToWddm32(dtc, migrated) == false);
+    }
+
+    {
+        // ShaderVM: DXBC swizzle roundtrip + pixel OP_SLT/OP_SGE/OP_RCP/OP_RSQ + inverted OP_CLAMP
+        prismx::ShaderProgram prog;
+        // o1 = v1.zyxw (swap R and B!)
+        prog.Add({ prismx::OP_MOV, prismx::RegisterRef::Output(1), prismx::RegisterRef::Input(1).Swizzle(2, 1, 0, 3), {}, {} });
+        prog.Add({ prismx::OP_RET, {}, {}, {}, {} });
+
+        auto dxbc = prismx::DxbcContainer::BuildContainer(0, 5, 0, prog);
+        prismx::DxbcContainer parsed;
+        PRISMX_ASSERT(prismx::DxbcContainer::Parse(dxbc.data(), dxbc.size(), parsed) == true);
+        prismx::ShaderProgram decoded = parsed.DecodeToProgram();
+
+        std::array<prismx::VectorRegister, 16> consts{};
+        prismx::VectorRegister outCol{};
+        prismx::PrismShaderVM::ExecutePixelShader(decoded, {}, { 0.2f, 0.4f, 0.8f, 1.0f }, {}, {}, consts, nullptr, outCol);
+        PRISMX_ASSERT(std::abs(outCol.x() - 0.8f) < 1e-5f);
+        PRISMX_ASSERT(std::abs(outCol.y() - 0.4f) < 1e-5f);
+        PRISMX_ASSERT(std::abs(outCol.z() - 0.2f) < 1e-5f);
+
+        prismx::ShaderProgram mathPs;
+        // r0 = rcp(c0) = (0.5, 0.25, 0.125, 1.0)
+        mathPs.Add({ prismx::OP_RCP, prismx::RegisterRef::Temp(0), prismx::RegisterRef::Const(0), {}, {} });
+        // r1 = rsq(c1) = (0.5, 0.25, 0.5, 1.0) for (4, 16, 4, 1)
+        mathPs.Add({ prismx::OP_RSQ, prismx::RegisterRef::Temp(1), prismx::RegisterRef::Const(1), {}, {} });
+        // r2 = slt(r0, r1) -> (0, 0, 1, 0)
+        mathPs.Add({ prismx::OP_SLT, prismx::RegisterRef::Temp(2), prismx::RegisterRef::Temp(0), prismx::RegisterRef::Temp(1), {} });
+        // r3 = sge(r0, r1) -> (1, 1, 0, 1)
+        mathPs.Add({ prismx::OP_SGE, prismx::RegisterRef::Temp(3), prismx::RegisterRef::Temp(0), prismx::RegisterRef::Temp(1), {} });
+        // o1 = clamp(c2, c3, c4) with inverted min > max (c3=1.0 > c4=0.0)
+        mathPs.Add({ prismx::OP_CLAMP, prismx::RegisterRef::Output(1, 0x1), prismx::RegisterRef::Const(2), prismx::RegisterRef::Const(3), prismx::RegisterRef::Const(4) });
+        mathPs.Add({ prismx::OP_MOV, prismx::RegisterRef::Output(1, 0x2), prismx::RegisterRef::Temp(0).Swizzle(0, 0, 0, 0), {}, {} });
+        mathPs.Add({ prismx::OP_MOV, prismx::RegisterRef::Output(1, 0x4), prismx::RegisterRef::Temp(1).Swizzle(1, 1, 1, 1), {}, {} });
+        mathPs.Add({ prismx::OP_MOV, prismx::RegisterRef::Output(1, 0x8), prismx::RegisterRef::Temp(2).Swizzle(2, 2, 2, 2), {}, {} });
+        mathPs.Add({ prismx::OP_RET, {}, {}, {}, {} });
+
+        consts[0] = { 2.0f, 4.0f, 8.0f, 1.0f };
+        consts[1] = { 4.0f, 16.0f, 4.0f, 1.0f };
+        consts[2] = { 0.5f, 0.5f, 0.5f, 0.5f };
+        consts[3] = { 1.0f, 1.0f, 1.0f, 1.0f }; // inverted min
+        consts[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; // inverted max
+        prismx::PrismShaderVM::ExecutePixelShader(mathPs, {}, {}, {}, {}, consts, nullptr, outCol);
+        PRISMX_ASSERT(std::abs(outCol.x() - 0.5f) < 1e-5f);
+        PRISMX_ASSERT(std::abs(outCol.y() - 0.5f) < 1e-5f);
+        PRISMX_ASSERT(std::abs(outCol.z() - 0.25f) < 1e-5f);
+        PRISMX_ASSERT(std::abs(outCol.w() - 1.0f) < 1e-5f);
+    }
+
+    // 5. Physics M179-182, Audio, DirectComposition & Canvas2D Regressions
+    {
+        // M182: Static body zero invInertia & positive rotational KE under 180-deg rotation
+        prismx::physics::RigidBodyDesc staticDesc{};
+        staticDesc.massKg = 0.0f;
+        prismx::physics::RigidBody staticBody(staticDesc);
+        PRISMX_ASSERT(staticBody.invMass == 0.0f);
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                PRISMX_ASSERT(staticBody.invInertiaBody.m[r][c] == 0.0f);
+                PRISMX_ASSERT(staticBody.invInertiaWorld.m[r][c] == 0.0f);
+            }
+        }
+
+        prismx::physics::RigidBodyDesc dynDesc{};
+        dynDesc.shape = prismx::physics::ColliderShape::Box;
+        dynDesc.halfExtents = { 0.5f, 0.5f, 0.5f };
+        dynDesc.massKg = 6.0f; // Izz = (6/12)*(1+1) = 1.0
+        prismx::physics::RigidBody dynBody(dynDesc);
+        dynBody.orientation = { 0.0f, 0.0f, 1.0f, 0.0f }; // 180-degree rotation around Y
+        dynBody.UpdateWorldInertia();
+        dynBody.angularVelocity = { 0.0f, 0.0f, 4.0f };
+        float rotKE = dynBody.ComputeKineticEnergy();
+        PRISMX_ASSERT(rotKE > 7.9f && rotKE < 8.1f); // 0.5 * 1.0 * 4^2 = 8.0 (never negative!)
+    }
+
+    {
+        // M180: Large dtSec capped cleanly (no freeze), NaN rejected
+        prismx::elastic::DirectCompositionElasticPipeline elasticPipe;
+        auto* vis = elasticPipe.GetVisual();
+        PRISMX_ASSERT(vis->StepSimulation(1000.0f) == prismx::elastic::S_OK);
+        PRISMX_ASSERT(vis->StepSimulation(std::numeric_limits<float>::quiet_NaN()) == prismx::elastic::E_INVALIDARG);
+    }
+
+    {
+        // M179: NaN/Inf guard in SampleHeight & SampleNormal + O(1) swap wave propagation
+        prismx::fluid::DirectCompositionFluidPipeline fluidPipe;
+        auto* vis = fluidPipe.GetVisual();
+        vis->InjectImpulse(0.5f, 0.5f, 1.0f);
+        PRISMX_ASSERT(vis->StepSimulation(0.016f) == prismx::fluid::S_OK);
+        float nanVal = std::numeric_limits<float>::quiet_NaN();
+        float infVal = std::numeric_limits<float>::infinity();
+        PRISMX_ASSERT(vis->SampleHeight(nanVal, 0.5f) == 0.0f);
+        PRISMX_ASSERT(vis->SampleHeight(infVal, -infVal) == 0.0f);
+        auto n = vis->SampleNormal(nanVal, infVal);
+        PRISMX_ASSERT(std::isfinite(n.x) && std::isfinite(n.y) && std::isfinite(n.z) && std::abs(n.z - 1.0f) < 1e-5f);
+    }
+
+    {
+        // Audio: finite LoopCount termination + malformed format guards
+        prismx::audio::WAVEFORMATEX fmt{};
+        fmt.wFormatTag = prismx::audio::WAVE_FORMAT_PCM;
+        fmt.nChannels = 1;
+        fmt.nSamplesPerSec = 48000;
+        fmt.wBitsPerSample = 16;
+        prismx::audio::PrismAudioSourceVoiceImpl voice(fmt, 2.0f);
+
+        std::vector<int16_t> samples(10, 10000);
+        prismx::audio::XAUDIO2_BUFFER buf{};
+        buf.pAudioData = reinterpret_cast<const uint8_t*>(samples.data());
+        buf.AudioBytes = static_cast<uint32_t>(samples.size() * sizeof(int16_t));
+        buf.LoopBegin = 0;
+        buf.LoopCount = 2; // 1 initial play + 2 loops = 30 frames total
+        PRISMX_ASSERT(voice.SubmitSourceBuffer(&buf) == 0);
+        PRISMX_ASSERT(voice.Start() == 0);
+
+        std::vector<float> outStereo(200, 0.0f);
+        voice.MixInto(outStereo.data(), 100, 48000);
+        prismx::audio::XAUDIO2_VOICE_STATE st{};
+        voice.GetState(&st);
+        PRISMX_ASSERT(st.BuffersQueued == 0);
+        PRISMX_ASSERT(st.SamplesPlayed == 30);
+
+        // Zero targetSampleRate / malformed format must not divide by zero
+        voice.MixInto(outStereo.data(), 10, 0);
+        prismx::audio::WAVEFORMATEX badFmt{};
+        badFmt.nChannels = 0;
+        badFmt.wBitsPerSample = 4;
+        prismx::audio::PrismAudioSourceVoiceImpl badVoice(badFmt, 2.0f);
+        badVoice.SubmitSourceBuffer(&buf);
+        badVoice.Start();
+        badVoice.MixInto(outStereo.data(), 10, 48000);
+    }
+
+    {
+        // DirectComposition: reject self-insertion and cyclic AddVisual
+        prismx::ComPtr<prismx::IDCompositionDevice> dcompDev;
+        PRISMX_ASSERT(prismx::DCompositionCreateDevice(nullptr, prismx::IID_IDCompositionDevice, dcompDev.PutVoid()) == 0);
+        prismx::ComPtr<prismx::IDCompositionVisual> v1, v2;
+        PRISMX_ASSERT(dcompDev->CreateVisual(v1.Put()) == 0);
+        PRISMX_ASSERT(dcompDev->CreateVisual(v2.Put()) == 0);
+
+        PRISMX_ASSERT(v1->AddVisual(v1.Get(), true, nullptr) == prismx::E_INVALIDARG);
+        PRISMX_ASSERT(v1->AddVisual(v2.Get(), true, nullptr) == 0);
+        PRISMX_ASSERT(v2->AddVisual(v1.Get(), true, nullptr) == prismx::E_INVALIDARG);
+        v1->RemoveAllVisuals();
+    }
+
+    {
+        // Canvas2D: RoundRect fills interior contour + rounds corners + BlendMode::Overlay + SubdivideArc p0 == p1 safety
+        prismx::ComPtr<prismx::canvas2d::Canvas2D> canvas;
+        canvas.Attach(new prismx::canvas2d::Canvas2D(64, 64));
+        canvas->SetFillColor(prismx::canvas2d::CanvasColor::Red());
+        canvas->BeginPath();
+        canvas->RoundRect(8.0f, 8.0f, 48.0f, 48.0f, 8.0f);
+        canvas->Fill();
+        auto interiorPx = canvas->GetSurface()->GetPixel(20, 32);
+        PRISMX_ASSERT(interiorPx.r > 0.95f && interiorPx.g < 0.05f && interiorPx.a > 0.95f);
+        auto centerPx = canvas->GetSurface()->GetPixel(32, 32);
+        PRISMX_ASSERT(centerPx.r > 0.95f && centerPx.g < 0.05f && centerPx.a >= 0.70f);
+        auto cornerOutsidePx = canvas->GetSurface()->GetPixel(9, 9);
+        PRISMX_ASSERT(cornerOutsidePx.a < 0.05f);
+
+        // W3C Overlay blend mode check (dst <= 0.5 -> 2*s*d; dst > 0.5 -> 1 - 2*(1-d)*(1-s))
+        auto ovDark = prismx::canvas2d::BlendColors({ 0.5f, 0.5f, 0.5f, 1.0f }, { 0.25f, 0.25f, 0.25f, 1.0f }, prismx::canvas2d::BlendMode::Overlay);
+        PRISMX_ASSERT(std::abs(ovDark.r - 0.25f) < 1e-4f);
+        auto ovLight = prismx::canvas2d::BlendColors({ 0.5f, 0.5f, 0.5f, 1.0f }, { 0.75f, 0.75f, 0.75f, 1.0f }, prismx::canvas2d::BlendMode::Overlay);
+        PRISMX_ASSERT(std::abs(ovLight.r - 0.75f) < 1e-4f);
+        auto ovTint = prismx::canvas2d::BlendColors({ 0.8f, 0.2f, 0.5f, 1.0f }, { 0.75f, 0.25f, 0.5f, 1.0f }, prismx::canvas2d::BlendMode::Overlay);
+        // r: 1 - 2*(0.25)*(0.2) = 0.9, g: 2*(0.2)*(0.25) = 0.1
+        PRISMX_ASSERT(std::abs(ovTint.r - 0.9f) < 1e-4f);
+        PRISMX_ASSERT(std::abs(ovTint.g - 0.1f) < 1e-4f);
+
+        // VectorPath SubdivideArc with p0 == p1 & zero-tolerance SubdivideQuad/Cubic safety
+        std::vector<prismx::vector_font::Point2D> pts;
+        prismx::vector_font::VectorPath::SubdivideArc({ 10.f, 10.f }, { 10.f, 10.f }, 5.f, 5.f, 0.f, false, true, 0.5f, pts);
+        PRISMX_ASSERT(pts.empty());
+        prismx::vector_font::VectorPath::SubdivideQuad({ 0.f, 0.f }, { 50.f, 100.f }, { 100.f, 0.f }, 0.0f, pts);
+        PRISMX_ASSERT(!pts.empty() && std::isfinite(pts.back().x));
+    }
+
+    PRISMX_PASS()
+    return 0;
+}
+
 int main() {
     try {
         std::cout << "========================================================\n";
@@ -17204,9 +17891,10 @@ int main() {
     if (Test_PrismX_Official_DirectComposition_ElasticSoftBody_Architecture() != 0) return 1;
     if (Test_PrismX_Official_DirectComposition_ClothDynamics_Architecture() != 0) return 1;
     if (Test_PrismX_Official_DirectComposition_RigidBody_Architecture() != 0) return 1;
+    if (Test_Audit_Hardening_Regressions() != 0) return 1;
 
     std::cout << "========================================================\n";
-    std::cout << " ALL PRISMX GRAPHICS SUBSYSTEM TESTS PASSED! (182/182)  \n";
+    std::cout << " ALL PRISMX GRAPHICS SUBSYSTEM TESTS PASSED! (183/183)  \n";
     std::cout << "========================================================\n";
     return 0;
     } catch (const std::exception& e) {

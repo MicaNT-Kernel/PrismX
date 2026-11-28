@@ -146,6 +146,16 @@ struct Matrix3x3 {
         return res;
     }
 
+    static constexpr Matrix3x3 Zero() noexcept {
+        Matrix3x3 res{};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                res.m[r][c] = 0.0f;
+            }
+        }
+        return res;
+    }
+
     static Matrix3x3 FromQuaternion(const Quaternion& q) noexcept {
         Matrix3x3 res{};
         float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
@@ -210,8 +220,10 @@ public:
     Vector3       torqueAccumulator{0.0f, 0.0f, 0.0f};
 
     float         invMass{1.0f};
-    Matrix3x3     invInertiaBody{};
-    Matrix3x3     invInertiaWorld{};
+    Matrix3x3     inertiaBody{Matrix3x3::Zero()};
+    Matrix3x3     inertiaWorld{Matrix3x3::Zero()};
+    Matrix3x3     invInertiaBody{Matrix3x3::Zero()};
+    Matrix3x3     invInertiaWorld{Matrix3x3::Zero()};
 
     RigidBody() = default;
 
@@ -219,11 +231,13 @@ public:
         : desc(d), position(pos) {
         if (desc.massKg <= 1e-4f) {
             invMass = 0.0f;
-            invInertiaBody = {};
-            invInertiaWorld = {};
+            inertiaBody = Matrix3x3::Zero();
+            inertiaWorld = Matrix3x3::Zero();
+            invInertiaBody = Matrix3x3::Zero();
+            invInertiaWorld = Matrix3x3::Zero();
         } else {
             invMass = 1.0f / desc.massKg;
-            Matrix3x3 inertia{};
+            Matrix3x3 inertia = Matrix3x3::Zero();
             if (desc.shape == ColliderShape::Box) {
                 float w = desc.halfExtents.x * 2.0f;
                 float h = desc.halfExtents.y * 2.0f;
@@ -239,6 +253,8 @@ public:
                 inertia.m[1][1] = val;
                 inertia.m[2][2] = val;
             }
+            inertiaBody = inertia;
+            invInertiaBody = Matrix3x3::Zero();
             invInertiaBody.m[0][0] = (inertia.m[0][0] > 1e-6f) ? 1.0f / inertia.m[0][0] : 0.0f;
             invInertiaBody.m[1][1] = (inertia.m[1][1] > 1e-6f) ? 1.0f / inertia.m[1][1] : 0.0f;
             invInertiaBody.m[2][2] = (inertia.m[2][2] > 1e-6f) ? 1.0f / inertia.m[2][2] : 0.0f;
@@ -247,9 +263,15 @@ public:
     }
 
     void UpdateWorldInertia() noexcept {
-        if (invMass <= 0.0f) return;
+        if (invMass <= 0.0f) {
+            inertiaWorld = Matrix3x3::Zero();
+            invInertiaWorld = Matrix3x3::Zero();
+            return;
+        }
         Matrix3x3 R = Matrix3x3::FromQuaternion(orientation);
-        invInertiaWorld = R * invInertiaBody * R.Transpose();
+        Matrix3x3 Rt = R.Transpose();
+        inertiaWorld = R * inertiaBody * Rt;
+        invInertiaWorld = R * invInertiaBody * Rt;
     }
 
     void ApplyForce(const Vector3& force) noexcept {
@@ -270,9 +292,9 @@ public:
     [[nodiscard]] float ComputeKineticEnergy() const noexcept {
         if (invMass <= 0.0f) return 0.0f;
         float linEnergy = 0.5f * desc.massKg * linearVelocity.LengthSquared();
-        Vector3 angMom = Matrix3x3::FromQuaternion(orientation).Multiply(angularVelocity);
+        Vector3 angMom = inertiaWorld.Multiply(angularVelocity);
         float angEnergy = 0.5f * angularVelocity.Dot(angMom);
-        return linEnergy + angEnergy;
+        return linEnergy + std::max(0.0f, angEnergy);
     }
 };
 
@@ -329,7 +351,7 @@ public:
     }
 
     void Step(float dtSec) noexcept {
-        if (dtSec <= 0.0f || m_bodies.empty()) return;
+        if (!std::isfinite(dtSec) || dtSec <= 0.0f || m_bodies.empty()) return;
         const float dt = std::clamp(dtSec, 0.001f, 0.033f);
 
         // 1. External forces & velocity integration
@@ -351,7 +373,7 @@ public:
 
         // 3. Iterative Sequential Impulse Solver
         for (uint32_t iter = 0; iter < m_solverIterations; ++iter) {
-            SolveContactImpulses();
+            SolveContactImpulses(dt);
         }
 
         // 4. Position & Orientation Integration
@@ -478,9 +500,11 @@ private:
         m_telemetry.totalContactManifolds += m_manifolds.size();
     }
 
-    void SolveContactImpulses() noexcept {
+    void SolveContactImpulses(float dt) noexcept {
         const float baumgarte = 0.2f;
         const float slop = 0.005f;
+        const float safeDt = std::max(dt, 1e-4f);
+        constexpr float kRestitutionVelocityThreshold = 0.5f;
 
         for (auto& mf : m_manifolds) {
             RigidBody& bA = m_bodies[mf.bodyA];
@@ -503,13 +527,17 @@ private:
                 float effMass = termA + termB;
                 if (effMass < 1e-6f) continue;
 
-                float e = bA.desc.restitution;
-                if (pB) e = std::min(e, pB->desc.restitution);
+                // Suppress restitution below resting velocity threshold to prevent floor micro-jitter
+                float e = 0.0f;
+                if (-vn > kRestitutionVelocityThreshold) {
+                    e = bA.desc.restitution;
+                    if (pB) e = std::min(e, pB->desc.restitution);
+                }
 
-                float penetrationBias = (std::max(0.0f, cp.penetration - slop) * baumgarte) / 0.016f;
+                float penetrationBias = (std::max(0.0f, cp.penetration - slop) * baumgarte) / safeDt;
                 float impulseMagnitude = (-(1.0f + e) * vn + penetrationBias) / effMass;
 
-                // Clamp accumulated impulse
+                // Clamp accumulated normal impulse
                 float oldImpulse = cp.accumulatedNormalImpulse;
                 cp.accumulatedNormalImpulse = std::max(0.0f, oldImpulse + impulseMagnitude);
                 float deltaImpulse = cp.accumulatedNormalImpulse - oldImpulse;
@@ -518,8 +546,14 @@ private:
                 bA.ApplyImpulse(P, cp.position);
                 if (pB) pB->ApplyImpulse(-P, cp.position);
 
-                // Tangential Friction
-                Vector3 tangent = (relVel - cp.normal * vn);
+                // Recompute relative velocity after normal impulse before solving friction
+                Vector3 vAPost = bA.linearVelocity + bA.angularVelocity.Cross(rA);
+                Vector3 vBPost = pB ? (pB->linearVelocity + pB->angularVelocity.Cross(rB)) : Vector3{0.0f, 0.0f, 0.0f};
+                Vector3 relVelPost = vAPost - vBPost;
+                float vnPost = relVelPost.Dot(cp.normal);
+
+                // Tangential Coulomb Friction
+                Vector3 tangent = relVelPost - cp.normal * vnPost;
                 float vt = tangent.Length();
                 if (vt > 1e-5f) {
                     Vector3 tDir = tangent / vt;
@@ -530,9 +564,10 @@ private:
                         float mu = bA.desc.friction;
                         if (pB) mu = std::sqrt(mu * pB->desc.friction);
 
-                        float fImpulse = -vt / frictionEffMass;
                         float maxFriction = mu * cp.accumulatedNormalImpulse;
-                        fImpulse = std::clamp(fImpulse, -maxFriction, maxFriction);
+                        float remainingFriction = std::max(0.0f, maxFriction - cp.accumulatedTangentImpulse);
+                        float fImpulse = std::clamp(-vt / frictionEffMass, -remainingFriction, remainingFriction);
+                        cp.accumulatedTangentImpulse += std::abs(fImpulse);
 
                         Vector3 Pt = tDir * fImpulse;
                         bA.ApplyImpulse(Pt, cp.position);

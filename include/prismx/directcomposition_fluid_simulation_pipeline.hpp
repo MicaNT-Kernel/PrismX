@@ -223,6 +223,9 @@ public:
     }
 
     int32_t InjectImpulse(float normX, float normY, float amplitude) noexcept override {
+        if (!std::isfinite(normX) || !std::isfinite(normY) || !std::isfinite(amplitude)) {
+            return E_INVALIDARG;
+        }
         normX = std::clamp(normX, 0.0f, 1.0f);
         normY = std::clamp(normY, 0.0f, 1.0f);
 
@@ -260,7 +263,7 @@ public:
     }
 
     int32_t StepSimulation(float dtSec) noexcept override {
-        if (dtSec <= 0.0f) return E_INVALIDARG;
+        if (!std::isfinite(dtSec) || dtSec <= 0.0f) return E_INVALIDARG;
 
         FluidSimulationParameters p{};
         m_effect->GetParameters(&p);
@@ -332,9 +335,9 @@ public:
             }
         }
 
-        // Buffer cycle swap: Previous <- Current, Current <- Next
-        m_heightPrevious = m_heightCurrent;
-        m_heightCurrent = m_heightNext;
+        // O(1) buffer cycle swap: Previous <- Current, Current <- Next
+        std::swap(m_heightPrevious, m_heightCurrent);
+        std::swap(m_heightCurrent, m_heightNext);
 
         m_metrics.totalSimulationSteps++;
         m_metrics.maxSurfaceDisplacementM = maxDisp;
@@ -343,14 +346,18 @@ public:
     }
 
     [[nodiscard]] float SampleHeight(float normX, float normY) const noexcept override {
+        if (!std::isfinite(normX) || !std::isfinite(normY) || m_w == 0 || m_h == 0 ||
+            m_heightCurrent.size() < static_cast<size_t>(m_w) * m_h) {
+            return 0.0f;
+        }
         normX = std::clamp(normX, 0.0f, 1.0f);
         normY = std::clamp(normY, 0.0f, 1.0f);
 
         float fx = normX * static_cast<float>(m_w - 1);
         float fy = normY * static_cast<float>(m_h - 1);
 
-        uint32_t x0 = static_cast<uint32_t>(std::floor(fx));
-        uint32_t y0 = static_cast<uint32_t>(std::floor(fy));
+        uint32_t x0 = std::min(static_cast<uint32_t>(std::floor(fx)), m_w - 1);
+        uint32_t y0 = std::min(static_cast<uint32_t>(std::floor(fy)), m_h - 1);
         uint32_t x1 = std::min(x0 + 1, m_w - 1);
         uint32_t y1 = std::min(y0 + 1, m_h - 1);
 
@@ -369,6 +376,10 @@ public:
     }
 
     [[nodiscard]] Vector3 SampleNormal(float normX, float normY) const noexcept override {
+        if (!std::isfinite(normX) || !std::isfinite(normY) || m_w == 0 || m_h == 0 ||
+            m_heightCurrent.size() < static_cast<size_t>(m_w) * m_h) {
+            return {0.0f, 0.0f, 1.0f};
+        }
         normX = std::clamp(normX, 0.0f, 1.0f);
         normY = std::clamp(normY, 0.0f, 1.0f);
 
@@ -378,8 +389,8 @@ public:
         float fx = normX * static_cast<float>(m_w - 1);
         float fy = normY * static_cast<float>(m_h - 1);
 
-        uint32_t x = static_cast<uint32_t>(std::round(fx));
-        uint32_t y = static_cast<uint32_t>(std::round(fy));
+        uint32_t x = std::min(static_cast<uint32_t>(std::round(fx)), m_w - 1);
+        uint32_t y = std::min(static_cast<uint32_t>(std::round(fy)), m_h - 1);
 
         uint32_t x0 = (x > 0) ? (x - 1) : 0;
         uint32_t x1 = (x + 1 < m_w) ? (x + 1) : (m_w - 1);

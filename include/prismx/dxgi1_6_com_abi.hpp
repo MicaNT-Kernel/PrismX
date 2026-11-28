@@ -309,7 +309,7 @@ public:
         }
     }
 
-    ~PrismDXGISwapChain4Impl() override {
+    ~PrismDXGISwapChain4Impl() {
         for (auto* b : m_buffers) b->Release();
     }
 
@@ -639,6 +639,76 @@ public:
     HRESULT SetMaximumFrameLatency(uint32_t m) override { m_maxLatency = m; return S_OK; }
     HRESULT GetMaximumFrameLatency(uint32_t* m) override { if (m) *m = m_maxLatency; return S_OK; }
     void    Trim() override {}
+};
+
+// Debug Interfaces (dxgidebug.h: IDXGIDebug, IDXGIDebug1)
+inline constexpr IID OFFICIAL_IID_IDXGIDebug =
+    { 0x119e7452, 0xde9e, 0x40ed, { 0x88, 0x06, 0x88, 0xf9, 0x0c, 0x12, 0xb4, 0x41 } };
+inline constexpr IID IID_IDXGIDebug = OFFICIAL_IID_IDXGIDebug;
+
+inline constexpr IID OFFICIAL_IID_IDXGIDebug1 =
+    { 0xc5a05f0c, 0x16f2, 0x4adf, { 0x9f, 0x4d, 0xa8, 0xc4, 0xd5, 0x8a, 0xc5, 0x50 } };
+inline constexpr IID IID_IDXGIDebug1 = OFFICIAL_IID_IDXGIDebug1;
+
+class IDXGIDebug : public IUnknown {
+public:
+    virtual HRESULT ReportLiveObjects(GUID apiid, uint32_t flags) = 0;
+};
+
+class IDXGIDebug1 : public IDXGIDebug {
+public:
+    virtual void EnableLeakTrackingForThread() = 0;
+    virtual void DisableLeakTrackingForThread() = 0;
+    virtual int32_t IsLeakTrackingEnabledForThread() = 0;
+};
+
+class PrismDXGIDebug1Impl final : public IDXGIDebug1 {
+private:
+    std::atomic<uint32_t> m_refCount{ 1 };
+    std::atomic<bool>     m_leakTrackingEnabled{ false };
+    std::atomic<uint32_t> m_reportCount{ 0 };
+
+public:
+    HRESULT QueryInterface(const IID& riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown ||
+            riid == OFFICIAL_IID_IDXGIDebug ||
+            riid == OFFICIAL_IID_IDXGIDebug1) {
+            *ppv = static_cast<IDXGIDebug1*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    uint32_t AddRef() override { return m_refCount.fetch_add(1, std::memory_order_relaxed) + 1; }
+    uint32_t Release() override {
+        uint32_t c = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) delete this;
+        return c;
+    }
+
+    HRESULT ReportLiveObjects(GUID /*apiid*/, uint32_t /*flags*/) override {
+        m_reportCount.fetch_add(1, std::memory_order_relaxed);
+        return S_OK;
+    }
+
+    void EnableLeakTrackingForThread() override {
+        m_leakTrackingEnabled.store(true, std::memory_order_release);
+    }
+
+    void DisableLeakTrackingForThread() override {
+        m_leakTrackingEnabled.store(false, std::memory_order_release);
+    }
+
+    int32_t IsLeakTrackingEnabledForThread() override {
+        return m_leakTrackingEnabled.load(std::memory_order_acquire) ? 1 : 0;
+    }
+
+    uint32_t GetReportCount() const noexcept {
+        return m_reportCount.load(std::memory_order_acquire);
+    }
 };
 
 inline HRESULT CreateDXGIFactory2(uint32_t Flags, const IID& riid, void** ppFactory) noexcept {

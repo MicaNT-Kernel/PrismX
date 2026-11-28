@@ -273,6 +273,7 @@ public:
     }
 
     const std::vector<PathCommand>& GetCommands() const noexcept { return m_commands; }
+    Point2D GetCurrentPoint() const noexcept { return m_currentPoint; }
 
     Rect2D ComputeBounds() const {
         if (m_commands.empty()) return { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -336,7 +337,15 @@ public:
     }
 
     // De Casteljau recursive subdivision for Quadratic Bézier
-    static void SubdivideQuad(Point2D p0, Point2D p1, Point2D p2, float tol, std::vector<Point2D>& outPoints) {
+    static void SubdivideQuad(Point2D p0, Point2D p1, Point2D p2, float tol, std::vector<Point2D>& outPoints, int depth = 0) {
+        constexpr int kMaxSubdivDepth = 16;
+        if (!std::isfinite(p0.x) || !std::isfinite(p0.y) ||
+            !std::isfinite(p1.x) || !std::isfinite(p1.y) ||
+            !std::isfinite(p2.x) || !std::isfinite(p2.y)) {
+            return;
+        }
+        float safeTol = (std::isfinite(tol) && tol > 1e-4f) ? tol : 1e-4f;
+
         // Flatness check: distance from control point to line segment (p0, p2)
         Point2D d = p2 - p0;
         float dLenSq = d.LengthSquared();
@@ -348,7 +357,7 @@ public:
             distSq = (p1 - p0).LengthSquared();
         }
 
-        if (distSq <= tol * tol) {
+        if (depth >= kMaxSubdivDepth || distSq <= safeTol * safeTol) {
             outPoints.push_back(p2);
             return;
         }
@@ -357,12 +366,21 @@ public:
         Point2D p12 = Point2D::Lerp(p1, p2, 0.5f);
         Point2D pMid = Point2D::Lerp(p01, p12, 0.5f);
 
-        SubdivideQuad(p0, p01, pMid, tol, outPoints);
-        SubdivideQuad(pMid, p12, p2, tol, outPoints);
+        SubdivideQuad(p0, p01, pMid, safeTol, outPoints, depth + 1);
+        SubdivideQuad(pMid, p12, p2, safeTol, outPoints, depth + 1);
     }
 
     // De Casteljau recursive subdivision for Cubic Bézier
-    static void SubdivideCubic(Point2D p0, Point2D p1, Point2D p2, Point2D p3, float tol, std::vector<Point2D>& outPoints) {
+    static void SubdivideCubic(Point2D p0, Point2D p1, Point2D p2, Point2D p3, float tol, std::vector<Point2D>& outPoints, int depth = 0) {
+        constexpr int kMaxSubdivDepth = 16;
+        if (!std::isfinite(p0.x) || !std::isfinite(p0.y) ||
+            !std::isfinite(p1.x) || !std::isfinite(p1.y) ||
+            !std::isfinite(p2.x) || !std::isfinite(p2.y) ||
+            !std::isfinite(p3.x) || !std::isfinite(p3.y)) {
+            return;
+        }
+        float safeTol = (std::isfinite(tol) && tol > 1e-4f) ? tol : 1e-4f;
+
         Point2D d = p3 - p0;
         float dLenSq = d.LengthSquared();
         float dist1Sq = 0.0f;
@@ -378,7 +396,7 @@ public:
             dist2Sq = (p2 - p0).LengthSquared();
         }
 
-        if (dist1Sq <= tol * tol && dist2Sq <= tol * tol) {
+        if (depth >= kMaxSubdivDepth || (dist1Sq <= safeTol * safeTol && dist2Sq <= safeTol * safeTol)) {
             outPoints.push_back(p3);
             return;
         }
@@ -392,12 +410,21 @@ public:
 
         Point2D pMid = Point2D::Lerp(p012, p123, 0.5f);
 
-        SubdivideCubic(p0, p01, p012, pMid, tol, outPoints);
-        SubdivideCubic(pMid, p123, p23, p3, tol, outPoints);
+        SubdivideCubic(p0, p01, p012, pMid, safeTol, outPoints, depth + 1);
+        SubdivideCubic(pMid, p123, p23, p3, safeTol, outPoints, depth + 1);
     }
 
     // Convert SVG Elliptical Arc to discrete line segments
     static void SubdivideArc(Point2D p0, Point2D p1, float rx, float ry, float angleDeg, bool largeArc, bool sweep, [[maybe_unused]] float tol, std::vector<Point2D>& outPoints) {
+        if (!std::isfinite(p0.x) || !std::isfinite(p0.y) ||
+            !std::isfinite(p1.x) || !std::isfinite(p1.y) ||
+            !std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(angleDeg)) {
+            return;
+        }
+        // Zero-length endpoint span (p0 == p1): omit arc per SVG spec (prevents 0/0 NaN)
+        if ((p1 - p0).LengthSquared() < 1e-10f) {
+            return;
+        }
         if (rx < 1e-4f || ry < 1e-4f) {
             outPoints.push_back(p1);
             return;
@@ -426,6 +453,10 @@ public:
 
         float num = rxSq * rySq - rxSq * pPrimeYsq - rySq * pPrimeXsq;
         float den = rxSq * pPrimeYsq + rySq * pPrimeXsq;
+        if (den < 1e-12f) {
+            outPoints.push_back(p1);
+            return;
+        }
         float sign = (largeArc != sweep) ? 1.0f : -1.0f;
         float coef = sign * std::sqrt(std::max(0.0f, num / den));
 

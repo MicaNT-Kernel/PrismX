@@ -12,7 +12,7 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT prismx::HRESULT DWriteCreateFactory(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL DWriteCreateFactory(
     uint32_t factoryType,
     const prismx::IID& iid,
     prismx::IUnknown** factory)

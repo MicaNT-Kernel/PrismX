@@ -310,7 +310,7 @@ public:
     }
 
     int32_t ApplyImpulse(const Vector3& origin, float radiusM, const Vector3& forceN) noexcept override {
-        if (radiusM <= 0.0f) return E_INVALIDARG;
+        if (!std::isfinite(radiusM) || radiusM <= 0.0f) return E_INVALIDARG;
         float rSq = radiusM * radiusM;
 
         for (auto& particle : m_particles) {
@@ -326,15 +326,18 @@ public:
     }
 
     int32_t StepSimulation(float dtSec) noexcept override {
-        if (dtSec <= 0.0f) return E_INVALIDARG;
+        if (!std::isfinite(dtSec) || dtSec <= 0.0f) return E_INVALIDARG;
 
         ElasticDeformationParameters p{};
         m_effect->GetParameters(&p);
 
-        // Sub-stepping for numerical stiffness stability: max dt = 0.004s
-        uint32_t subSteps = static_cast<uint32_t>(std::ceil(dtSec / 0.004f));
-        if (subSteps < 1) subSteps = 1;
-        float h = dtSec / static_cast<float>(subSteps);
+        // Sub-stepping for numerical stiffness stability: max dt = 0.004s, capped at 32 substeps
+        constexpr float kMaxSubDt = 0.004f;
+        constexpr uint32_t kMaxSubSteps = 32u;
+        float clampedDt = std::min(dtSec, kMaxSubDt * static_cast<float>(kMaxSubSteps));
+        uint32_t subSteps = static_cast<uint32_t>(std::ceil(clampedDt / kMaxSubDt));
+        subSteps = std::clamp(subSteps, 1u, kMaxSubSteps);
+        float h = clampedDt / static_cast<float>(subSteps);
 
         double totalDefEnergy = 0.0;
 

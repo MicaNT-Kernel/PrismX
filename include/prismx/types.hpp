@@ -42,6 +42,12 @@ struct LUID {
 // Standard COM Result Codes & Macros
 // ============================================================================
 
+#if defined(_WIN32)
+#define PRISMX_STDCALL __stdcall
+#else
+#define PRISMX_STDCALL
+#endif
+
 using HRESULT = int32_t;
 
 inline constexpr HRESULT S_OK            = 0L;
@@ -93,7 +99,8 @@ public:
     virtual HRESULT QueryInterface(const IID& riid, void** ppvObject) = 0;
     virtual uint32_t AddRef() = 0;
     virtual uint32_t Release() = 0;
-    virtual ~IUnknown() = default;
+protected:
+    ~IUnknown() = default;
 };
 
 // ============================================================================

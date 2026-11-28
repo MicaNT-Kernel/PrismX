@@ -258,7 +258,7 @@ public:
         if (m_pDevice11) m_pDevice11->AddRef();
     }
 
-    ~PrismD3D11On12DeviceImpl() override {
+    ~PrismD3D11On12DeviceImpl() {
         if (m_pDevice11) m_pDevice11->Release();
         if (m_pQueue12)  m_pQueue12->Release();
         if (m_pDevice12) m_pDevice12->Release();

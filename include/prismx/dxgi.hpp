@@ -357,7 +357,11 @@ public:
     HRESULT SetPrivateData(const IID&, uint32_t, const void*) override { return S_OK; }
     HRESULT SetPrivateDataInterface(const IID&, const IUnknown*) override { return S_OK; }
     HRESULT GetPrivateData(const IID&, uint32_t*, void*) override { return S_OK; }
-    HRESULT GetParent(const IID&, void**) override { return S_OK; }
+    HRESULT GetParent(const IID&, void** ppParent) override {
+        if (!ppParent) return E_POINTER;
+        *ppParent = nullptr;
+        return E_NOINTERFACE;
+    }
 
     HRESULT GetDesc(DXGI_MODE_DESC* pDesc) override {
         if (!pDesc) return E_POINTER;
@@ -417,7 +421,11 @@ public:
     HRESULT SetPrivateData(const IID&, uint32_t, const void*) override { return S_OK; }
     HRESULT SetPrivateDataInterface(const IID&, const IUnknown*) override { return S_OK; }
     HRESULT GetPrivateData(const IID&, uint32_t*, void*) override { return S_OK; }
-    HRESULT GetParent(const IID&, void**) override { return S_OK; }
+    HRESULT GetParent(const IID&, void** ppParent) override {
+        if (!ppParent) return E_POINTER;
+        *ppParent = nullptr;
+        return E_NOINTERFACE;
+    }
 
     HRESULT GetDesc(DXGI_OUTPUT_DESC* pDesc) override {
         if (!pDesc) return E_POINTER;
@@ -427,15 +435,23 @@ public:
 
     HRESULT GetDisplayModeList(DXGI_FORMAT, uint32_t, uint32_t* pNumModes, DXGI_MODE_DESC* pDesc) override {
         if (!pNumModes) return E_POINTER;
+        static constexpr DXGI_MODE_DESC kModes[3] = {
+            { 1920, 1080, { 60, 1 }, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE, DXGI_MODE_SCALING_UNSPECIFIED },
+            { 1280, 720,  { 60, 1 }, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE, DXGI_MODE_SCALING_UNSPECIFIED },
+            { 1024, 768,  { 60, 1 }, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE, DXGI_MODE_SCALING_UNSPECIFIED }
+        };
+        constexpr uint32_t kTotalModes = 3;
         if (!pDesc) {
-            *pNumModes = 3;
+            *pNumModes = kTotalModes;
             return S_OK;
         }
-        pDesc[0] = { 1920, 1080, { 60, 1 }, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE, DXGI_MODE_SCALING_UNSPECIFIED };
-        pDesc[1] = { 1280, 720, { 60, 1 }, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE, DXGI_MODE_SCALING_UNSPECIFIED };
-        pDesc[2] = { 1024, 768, { 60, 1 }, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE, DXGI_MODE_SCALING_UNSPECIFIED };
-        *pNumModes = 3;
-        return S_OK;
+        uint32_t capacity = *pNumModes;
+        uint32_t toWrite = (std::min)(capacity, kTotalModes);
+        for (uint32_t i = 0; i < toWrite; ++i) {
+            pDesc[i] = kModes[i];
+        }
+        *pNumModes = toWrite;
+        return (capacity < kTotalModes) ? DXGI_ERROR_MORE_DATA : S_OK;
     }
 
     HRESULT FindClosestMatchingMode(const DXGI_MODE_DESC* pModeToMatch, DXGI_MODE_DESC* pClosestMatch, IUnknown*) override {
@@ -473,7 +489,7 @@ public:
         m_outputs.push_back(new PrismXOutputImpl(L"\\\\.\\DISPLAY1", 1920, 1080));
     }
 
-    ~PrismXAdapterImpl() override {
+    ~PrismXAdapterImpl() {
         for (auto* out : m_outputs) out->Release();
     }
 
@@ -498,7 +514,11 @@ public:
     HRESULT SetPrivateData(const IID&, uint32_t, const void*) override { return S_OK; }
     HRESULT SetPrivateDataInterface(const IID&, const IUnknown*) override { return S_OK; }
     HRESULT GetPrivateData(const IID&, uint32_t*, void*) override { return S_OK; }
-    HRESULT GetParent(const IID&, void**) override { return S_OK; }
+    HRESULT GetParent(const IID&, void** ppParent) override {
+        if (!ppParent) return E_POINTER;
+        *ppParent = nullptr;
+        return E_NOINTERFACE;
+    }
 
     HRESULT EnumOutputs(uint32_t Output, IDXGIOutput** ppOutput) override {
         if (!ppOutput) return E_POINTER;
@@ -553,7 +573,7 @@ public:
         }
     }
 
-    ~PrismXSwapChainImpl() override {
+    ~PrismXSwapChainImpl() {
         for (auto* buf : m_backBuffers) buf->Release();
     }
 
@@ -583,7 +603,11 @@ public:
     HRESULT SetPrivateData(const IID&, uint32_t, const void*) override { return S_OK; }
     HRESULT SetPrivateDataInterface(const IID&, const IUnknown*) override { return S_OK; }
     HRESULT GetPrivateData(const IID&, uint32_t*, void*) override { return S_OK; }
-    HRESULT GetParent(const IID&, void**) override { return S_OK; }
+    HRESULT GetParent(const IID&, void** ppParent) override {
+        if (!ppParent) return E_POINTER;
+        *ppParent = nullptr;
+        return E_NOINTERFACE;
+    }
 
     HRESULT Present(uint32_t /*SyncInterval*/, uint32_t /*Flags*/) override {
         if (m_backBuffers.empty()) return E_FAIL;
@@ -683,7 +707,7 @@ public:
         m_adapters.push_back(new PrismXAdapterImpl(L"PrismX WARP Software Driver", 0x1414, 0x008c, 512ULL * 1024 * 1024, true));
     }
 
-    ~PrismXFactoryImpl() override {
+    ~PrismXFactoryImpl() {
         for (auto* a : m_adapters) a->Release();
     }
 
@@ -708,7 +732,11 @@ public:
     HRESULT SetPrivateData(const IID&, uint32_t, const void*) override { return S_OK; }
     HRESULT SetPrivateDataInterface(const IID&, const IUnknown*) override { return S_OK; }
     HRESULT GetPrivateData(const IID&, uint32_t*, void*) override { return S_OK; }
-    HRESULT GetParent(const IID&, void**) override { return S_OK; }
+    HRESULT GetParent(const IID&, void** ppParent) override {
+        if (!ppParent) return E_POINTER;
+        *ppParent = nullptr;
+        return E_NOINTERFACE;
+    }
 
     HRESULT EnumAdapters(uint32_t Adapter, IDXGIAdapter** ppAdapter) override {
         if (!ppAdapter) return E_POINTER;

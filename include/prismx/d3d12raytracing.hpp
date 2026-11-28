@@ -467,13 +467,16 @@ public:
     uint32_t getMaxRecursion() const { return m_maxRecursion; }
 };
 
-class Prism3D12GraphicsCommandListRaytracingImpl : public ID3D12GraphicsCommandList6 {
+class Prism3D12GraphicsCommandListRaytracingImpl : public ID3D12GraphicsCommandList6, public IPrismCommandListExecutable {
 private:
     std::atomic<uint32_t> m_ref{ 1 };
     ID3D12Device* m_pDevice{ nullptr };
     D3D12_COMMAND_LIST_TYPE m_type;
     ID3D12CommandAllocator* m_pAllocator{ nullptr };
     ID3D12StateObject* m_pStateObject{ nullptr };
+    bool m_isOpen{ true };
+    uint64_t m_recordedOps{ 0 };
+    std::vector<Prism3D12GraphicsCommandListImpl::Command> m_recordedCommands;
 
     // Telemetry & metrics
     uint32_t m_blasBuilds{ 0 };
@@ -556,27 +559,78 @@ public:
     D3D12_COMMAND_LIST_TYPE GetType() override { return m_type; }
 
     // ID3D12GraphicsCommandList
-    int32_t Close() override { return 0; }
+    int32_t Close() override {
+        m_isOpen = false;
+        return 0;
+    }
     int32_t Reset(ID3D12CommandAllocator* pAlloc, ID3D12PipelineState*) override {
         if (m_pAllocator) m_pAllocator->Release();
         m_pAllocator = pAlloc;
         if (m_pAllocator) m_pAllocator->AddRef();
+        m_recordedCommands.clear();
+        m_recordedOps = 0;
+        m_isOpen = true;
         return 0;
     }
     void ClearState(ID3D12PipelineState*) override {}
-    void ResourceBarrier(uint32_t, const D3D12_RESOURCE_BARRIER*) override {}
+    void ResourceBarrier(uint32_t NumBarriers, const D3D12_RESOURCE_BARRIER* pBarriers) override {
+        if (!m_isOpen || !pBarriers) return;
+        for (uint32_t i = 0; i < NumBarriers; ++i) {
+            if (pBarriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                Prism3D12GraphicsCommandListImpl::Command cmd{};
+                cmd.type = Prism3D12GraphicsCommandListImpl::CommandType::TransitionBarrier;
+                cmd.barrier = pBarriers[i].Transition;
+                m_recordedCommands.push_back(cmd);
+            }
+        }
+    }
     void RSSetViewports(uint32_t, const D3D12_VIEWPORT*) override {}
     void RSSetScissorRects(uint32_t, const D3D12_RECT*) override {}
     void OMSetRenderTargets(uint32_t, const D3D12_CPU_DESCRIPTOR_HANDLE*, int32_t, const D3D12_CPU_DESCRIPTOR_HANDLE*) override {}
-    void ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE, const float[4], uint32_t, const D3D12_RECT*) override {}
-    void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE, uint32_t, float, uint8_t, uint32_t, const D3D12_RECT*) override {}
+    void ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView, const float ColorRGBA[4], uint32_t, const D3D12_RECT*) override {
+        if (!m_isOpen) return;
+        Prism3D12GraphicsCommandListImpl::Command cmd{};
+        cmd.type = Prism3D12GraphicsCommandListImpl::CommandType::ClearRTV;
+        cmd.rtv = RenderTargetView;
+        if (ColorRGBA) std::memcpy(cmd.clearColor, ColorRGBA, sizeof(cmd.clearColor));
+        m_recordedCommands.push_back(cmd);
+    }
+    void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView, uint32_t, float Depth, uint8_t Stencil, uint32_t, const D3D12_RECT*) override {
+        if (!m_isOpen) return;
+        Prism3D12GraphicsCommandListImpl::Command cmd{};
+        cmd.type = Prism3D12GraphicsCommandListImpl::CommandType::ClearDSV;
+        cmd.dsv = DepthStencilView;
+        cmd.clearDepth = Depth;
+        cmd.clearStencil = Stencil;
+        m_recordedCommands.push_back(cmd);
+    }
     void IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY) override {}
     void IASetVertexBuffers(uint32_t, uint32_t, const D3D12_VERTEX_BUFFER_VIEW*) override {}
     void IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW*) override {}
     void SetGraphicsRootSignature(ID3D12RootSignature*) override {}
     void SetPipelineState(ID3D12PipelineState*) override {}
-    void DrawInstanced(uint32_t, uint32_t, uint32_t, uint32_t) override {}
-    void DrawIndexedInstanced(uint32_t, uint32_t, uint32_t, int32_t, uint32_t) override {}
+    void DrawInstanced(uint32_t, uint32_t, uint32_t, uint32_t) override { m_recordedOps++; }
+    void DrawIndexedInstanced(uint32_t, uint32_t, uint32_t, int32_t, uint32_t) override { m_recordedOps++; }
+
+    bool PrismIsOpen() const noexcept override { return m_isOpen; }
+    uint64_t PrismExecuteRecordedCommands() override {
+        uint64_t executed = m_recordedOps;
+        for (const auto& cmd : m_recordedCommands) {
+            if (cmd.type == Prism3D12GraphicsCommandListImpl::CommandType::TransitionBarrier) {
+                if (cmd.barrier.pResource) {
+                    if (auto* res = dynamic_cast<Prism3D12ResourceImpl*>(cmd.barrier.pResource)) {
+                        res->SetCurrentState(cmd.barrier.StateAfter);
+                    }
+                }
+            } else if (cmd.type == Prism3D12GraphicsCommandListImpl::CommandType::ClearRTV) {
+                Prism3D12DescriptorHeapImpl::ExecuteClearRTV(cmd.rtv, cmd.clearColor);
+            } else if (cmd.type == Prism3D12GraphicsCommandListImpl::CommandType::ClearDSV) {
+                Prism3D12DescriptorHeapImpl::ExecuteClearDSV(cmd.dsv, cmd.clearDepth, cmd.clearStencil);
+            }
+            ++executed;
+        }
+        return executed;
+    }
 
     // ID3D12GraphicsCommandList4
     void BuildRaytracingAccelerationStructure(
@@ -585,6 +639,7 @@ public:
         const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*) override
     {
         if (!pDesc) return;
+        m_recordedOps++;
         if (pDesc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL) {
             m_blasBuilds++;
         } else if (pDesc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
@@ -601,6 +656,7 @@ public:
         (void)dest;
         (void)src;
         (void)mode;
+        m_recordedOps++;
         m_asCopies++;
     }
 
@@ -612,6 +668,7 @@ public:
 
     void DispatchRays(const D3D12_DISPATCH_RAYS_DESC* pDesc) override {
         if (!pDesc) return;
+        m_recordedOps++;
         uint32_t totalRays = pDesc->Width * pDesc->Height * (pDesc->Depth > 0 ? pDesc->Depth : 1);
         m_raysDispatched += totalRays;
 
@@ -649,6 +706,7 @@ public:
 
     // ID3D12GraphicsCommandList6
     void DispatchMesh(uint32_t ThreadGroupCountX, uint32_t ThreadGroupCountY, uint32_t ThreadGroupCountZ) override {
+        m_recordedOps++;
         m_meshDispatches++;
         uint32_t groups = ThreadGroupCountX * (ThreadGroupCountY ? ThreadGroupCountY : 1) * (ThreadGroupCountZ ? ThreadGroupCountZ : 1);
         m_meshAmplifiedPrimitives += groups * 64;
@@ -781,18 +839,28 @@ public:
         return 0;
     }
 
+    uint32_t GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) const noexcept {
+        return Prism3D12DescriptorHeapImpl::GetDescriptorIncrementSize();
+    }
+
     void CreateRenderTargetView(ID3D12Resource* pResource, const D3D12_RENDER_TARGET_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
-        if (!DestDescriptor.ptr) return;
-        auto* heap = reinterpret_cast<Prism3D12DescriptorHeapImpl*>(DestDescriptor.ptr);
+        auto* entry = Prism3D12DescriptorHeapImpl::ResolveDescriptorHandle(DestDescriptor);
+        if (!entry) return;
         DXGI_FORMAT fmt = pDesc ? pDesc->Format : (pResource ? pResource->GetDesc().Format : DXGI_FORMAT_B8G8R8A8_UNORM);
-        heap->SetRTV(0, pResource, fmt);
+        entry->pResource = pResource;
+        entry->isRTV = 1;
+        entry->isDSV = 0;
+        entry->format = fmt;
     }
 
     void CreateDepthStencilView(ID3D12Resource* pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
-        if (!DestDescriptor.ptr) return;
-        auto* heap = reinterpret_cast<Prism3D12DescriptorHeapImpl*>(DestDescriptor.ptr);
+        auto* entry = Prism3D12DescriptorHeapImpl::ResolveDescriptorHandle(DestDescriptor);
+        if (!entry) return;
         DXGI_FORMAT fmt = pDesc ? pDesc->Format : (pResource ? pResource->GetDesc().Format : DXGI_FORMAT_D32_FLOAT);
-        heap->SetDSV(0, pResource, fmt);
+        entry->pResource = pResource;
+        entry->isRTV = 0;
+        entry->isDSV = 1;
+        entry->format = fmt;
     }
 
     // ID3D12Device5 Specific Implementations

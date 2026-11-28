@@ -12,7 +12,7 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT prismx::HRESULT D3D11CreateDevice(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3D11CreateDevice(
     prismx::IUnknown* pAdapter,
     uint32_t DriverType,
     void* Software,
@@ -29,7 +29,7 @@ PRISMX_DLLEXPORT prismx::HRESULT D3D11CreateDevice(
         FeatureLevels, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D3D11CreateDeviceAndSwapChain(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3D11CreateDeviceAndSwapChain(
     prismx::IUnknown* pAdapter,
     uint32_t DriverType,
     void* Software,

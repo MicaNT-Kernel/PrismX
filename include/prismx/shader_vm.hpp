@@ -269,14 +269,19 @@ public:
                                             (s0.z() > 1e-6f) ? (1.0f / std::sqrt(s0.z())) : 0.0f,
                                             (s0.w() > 1e-6f) ? (1.0f / std::sqrt(s0.w())) : 0.0f };
                     break;
-                case OP_CLAMP:
+                case OP_CLAMP: {
+                    auto safeClamp = [](float v, float lo, float hi) noexcept {
+                        if (lo > hi) std::swap(lo, hi);
+                        return std::clamp(v, lo, hi);
+                    };
                     result = VectorRegister{
-                        std::clamp(s0.x(), s1.x(), s2.x()),
-                        std::clamp(s0.y(), s1.y(), s2.y()),
-                        std::clamp(s0.z(), s1.z(), s2.z()),
-                        std::clamp(s0.w(), s1.w(), s2.w())
+                        safeClamp(s0.x(), s1.x(), s2.x()),
+                        safeClamp(s0.y(), s1.y(), s2.y()),
+                        safeClamp(s0.z(), s1.z(), s2.z()),
+                        safeClamp(s0.w(), s1.w(), s2.w())
                     };
                     break;
+                }
                 default:
                     break;
             }
@@ -348,14 +353,37 @@ public:
                 case OP_MAX:
                     result = VectorRegister{ std::max(s0.x(), s1.x()), std::max(s0.y(), s1.y()), std::max(s0.z(), s1.z()), std::max(s0.w(), s1.w()) };
                     break;
-                case OP_CLAMP:
+                case OP_SLT:
+                    result = VectorRegister{ (s0.x() < s1.x()) ? 1.0f : 0.0f, (s0.y() < s1.y()) ? 1.0f : 0.0f, (s0.z() < s1.z()) ? 1.0f : 0.0f, (s0.w() < s1.w()) ? 1.0f : 0.0f };
+                    break;
+                case OP_SGE:
+                    result = VectorRegister{ (s0.x() >= s1.x()) ? 1.0f : 0.0f, (s0.y() >= s1.y()) ? 1.0f : 0.0f, (s0.z() >= s1.z()) ? 1.0f : 0.0f, (s0.w() >= s1.w()) ? 1.0f : 0.0f };
+                    break;
+                case OP_RCP:
+                    result = VectorRegister{ (std::abs(s0.x()) > 1e-6f) ? (1.0f / s0.x()) : 0.0f,
+                                            (std::abs(s0.y()) > 1e-6f) ? (1.0f / s0.y()) : 0.0f,
+                                            (std::abs(s0.z()) > 1e-6f) ? (1.0f / s0.z()) : 0.0f,
+                                            (std::abs(s0.w()) > 1e-6f) ? (1.0f / s0.w()) : 0.0f };
+                    break;
+                case OP_RSQ:
+                    result = VectorRegister{ (s0.x() > 1e-6f) ? (1.0f / std::sqrt(s0.x())) : 0.0f,
+                                            (s0.y() > 1e-6f) ? (1.0f / std::sqrt(s0.y())) : 0.0f,
+                                            (s0.z() > 1e-6f) ? (1.0f / std::sqrt(s0.z())) : 0.0f,
+                                            (s0.w() > 1e-6f) ? (1.0f / std::sqrt(s0.w())) : 0.0f };
+                    break;
+                case OP_CLAMP: {
+                    auto safeClamp = [](float v, float lo, float hi) noexcept {
+                        if (lo > hi) std::swap(lo, hi);
+                        return std::clamp(v, lo, hi);
+                    };
                     result = VectorRegister{
-                        std::clamp(s0.x(), s1.x(), s2.x()),
-                        std::clamp(s0.y(), s1.y(), s2.y()),
-                        std::clamp(s0.z(), s1.z(), s2.z()),
-                        std::clamp(s0.w(), s1.w(), s2.w())
+                        safeClamp(s0.x(), s1.x(), s2.x()),
+                        safeClamp(s0.y(), s1.y(), s2.y()),
+                        safeClamp(s0.z(), s1.z(), s2.z()),
+                        safeClamp(s0.w(), s1.w(), s2.w())
                     };
                     break;
+                }
                 case OP_TEX:
                     if (sampler) {
                         result = sampler(inst.samplerSlot, s0.x(), s0.y());
@@ -513,18 +541,21 @@ public:
         const auto* hdr = reinterpret_cast<const DxbcHeader*>(data);
         const auto* bytePtr = reinterpret_cast<const uint8_t*>(data);
 
-        size_t headerAndOffsets = sizeof(DxbcHeader) + hdr->chunkCount * sizeof(uint32_t);
-        if (size < headerAndOffsets) return false;
+        const size_t effectiveSize = hdr->totalSize;
+        if (effectiveSize < sizeof(DxbcHeader)) return false;
+        const size_t maxChunks = (effectiveSize - sizeof(DxbcHeader)) / sizeof(uint32_t);
+        if (hdr->chunkCount > maxChunks) return false;
 
         const auto* offsets = reinterpret_cast<const uint32_t*>(bytePtr + sizeof(DxbcHeader));
         out.chunks.clear();
 
         for (uint32_t i = 0; i < hdr->chunkCount; ++i) {
             uint32_t offset = offsets[i];
-            if (offset + sizeof(DxbcChunkHeader) > size) return false;
+            if (offset > effectiveSize || effectiveSize - offset < sizeof(DxbcChunkHeader)) return false;
 
             const auto* chunkHdr = reinterpret_cast<const DxbcChunkHeader*>(bytePtr + offset);
-            if (offset + sizeof(DxbcChunkHeader) + chunkHdr->chunkSize > size) return false;
+            const size_t payloadOffset = static_cast<size_t>(offset) + sizeof(DxbcChunkHeader);
+            if (chunkHdr->chunkSize > effectiveSize - payloadOffset) return false;
 
             DxbcChunk chunk;
             chunk.fourCc = chunkHdr->fourCc;
@@ -557,14 +588,25 @@ public:
         uint32_t versionToken = ((programType & 0xFFFF) << 16) | ((majorVersion & 0xFF) << 8) | (minorVersion & 0xFF);
         shdrTokens.push_back(versionToken);
 
-        // Instruction tokens
+        auto packSwizzle = [](const uint8_t sw[4]) noexcept -> uint32_t {
+            return (static_cast<uint32_t>(sw[0] & 3u)) |
+                   (static_cast<uint32_t>(sw[1] & 3u) << 2) |
+                   (static_cast<uint32_t>(sw[2] & 3u) << 4) |
+                   (static_cast<uint32_t>(sw[3] & 3u) << 6);
+        };
+
+        // Instruction tokens (bit 15 signals encoded 8-bit swizzles in operand tokens)
         for (const auto& inst : prog.GetInstructions()) {
-            uint32_t opToken = (static_cast<uint32_t>(inst.op) & 0x7FF) | (5U << 24); // 5 dwords length
+            uint32_t opToken = (static_cast<uint32_t>(inst.op) & 0x7FFu) | 0x8000u | (5U << 24); // 5 dwords length
             shdrTokens.push_back(opToken);
-            shdrTokens.push_back(static_cast<uint32_t>(inst.dst.type) | (inst.dst.index << 8) | (inst.dst.writeMask << 16));
-            shdrTokens.push_back(static_cast<uint32_t>(inst.src0.type) | (inst.src0.index << 8));
-            shdrTokens.push_back(static_cast<uint32_t>(inst.src1.type) | (inst.src1.index << 8));
-            shdrTokens.push_back(static_cast<uint32_t>(inst.src2.type) | (inst.src2.index << 8) | (inst.samplerSlot << 16));
+            shdrTokens.push_back(static_cast<uint32_t>(inst.dst.type) | (static_cast<uint32_t>(inst.dst.index) << 8) |
+                                 (static_cast<uint32_t>(inst.dst.writeMask) << 16) | (packSwizzle(inst.dst.swizzle) << 24));
+            shdrTokens.push_back(static_cast<uint32_t>(inst.src0.type) | (static_cast<uint32_t>(inst.src0.index) << 8) |
+                                 (packSwizzle(inst.src0.swizzle) << 16));
+            shdrTokens.push_back(static_cast<uint32_t>(inst.src1.type) | (static_cast<uint32_t>(inst.src1.index) << 8) |
+                                 (packSwizzle(inst.src1.swizzle) << 16));
+            shdrTokens.push_back(static_cast<uint32_t>(inst.src2.type) | (static_cast<uint32_t>(inst.src2.index) << 8) |
+                                 (static_cast<uint32_t>(inst.samplerSlot) << 16) | (packSwizzle(inst.src2.swizzle) << 24));
         }
 
         uint32_t shdrPayloadBytes = static_cast<uint32_t>(shdrTokens.size() * sizeof(uint32_t));
@@ -638,13 +680,26 @@ public:
                 const auto* tokens = reinterpret_cast<const uint32_t*>(chunk.data.data());
                 size_t dwordCount = chunk.data.size() / sizeof(uint32_t);
 
+                auto unpackSwizzle = [](uint32_t packed, bool enabled, uint8_t (&sw)[4]) noexcept {
+                    if (!enabled) {
+                        sw[0] = 0; sw[1] = 1; sw[2] = 2; sw[3] = 3;
+                        return;
+                    }
+                    sw[0] = static_cast<uint8_t>(packed & 3u);
+                    sw[1] = static_cast<uint8_t>((packed >> 2) & 3u);
+                    sw[2] = static_cast<uint8_t>((packed >> 4) & 3u);
+                    sw[3] = static_cast<uint8_t>((packed >> 6) & 3u);
+                };
+
                 ShaderProgram prog;
                 size_t idx = 1; // Skip version token
-                while (idx + 4 < dwordCount) {
+                while (idx + 5 <= dwordCount) {
                     uint32_t opToken = tokens[idx];
-                    uint8_t op = static_cast<uint8_t>(opToken & 0x7FF);
-                    uint32_t dwordLen = (opToken >> 24) & 0x7F;
-                    if (dwordLen == 0) dwordLen = 5;
+                    uint8_t op = static_cast<uint8_t>(opToken & 0x7FFu);
+                    bool hasSwizzles = (opToken & 0x8000u) != 0;
+                    uint32_t dwordLen = (opToken >> 24) & 0x7Fu;
+                    if (dwordLen < 5) dwordLen = 5;
+                    if (idx + dwordLen > dwordCount) break;
 
                     uint32_t tDst = tokens[idx + 1];
                     uint32_t tSrc0 = tokens[idx + 2];
@@ -657,6 +712,10 @@ public:
                     inst.src0 = { static_cast<RegisterType>(tSrc0 & 0xFF), static_cast<uint8_t>((tSrc0 >> 8) & 0xFF), { 0, 1, 2, 3 }, 0x0F };
                     inst.src1 = { static_cast<RegisterType>(tSrc1 & 0xFF), static_cast<uint8_t>((tSrc1 >> 8) & 0xFF), { 0, 1, 2, 3 }, 0x0F };
                     inst.src2 = { static_cast<RegisterType>(tSrc2 & 0xFF), static_cast<uint8_t>((tSrc2 >> 8) & 0xFF), { 0, 1, 2, 3 }, 0x0F };
+                    unpackSwizzle((tDst >> 24) & 0xFFu, hasSwizzles, inst.dst.swizzle);
+                    unpackSwizzle((tSrc0 >> 16) & 0xFFu, hasSwizzles, inst.src0.swizzle);
+                    unpackSwizzle((tSrc1 >> 16) & 0xFFu, hasSwizzles, inst.src1.swizzle);
+                    unpackSwizzle((tSrc2 >> 24) & 0xFFu, hasSwizzles, inst.src2.swizzle);
                     inst.samplerSlot = static_cast<uint8_t>((tSrc2 >> 16) & 0xFF);
 
                     prog.Add(inst);

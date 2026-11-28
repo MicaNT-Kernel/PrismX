@@ -12,14 +12,14 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT prismx::HRESULT D3DCreateBlob(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3DCreateBlob(
     size_t Size,
     void** ppBlob)
 {
     return prismx::system32::Export_D3DCreateBlob(Size, ppBlob);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D3DCompile(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3DCompile(
     const void* pSrcData,
     size_t SrcDataSize,
     const char* pSourceName,
@@ -37,7 +37,7 @@ PRISMX_DLLEXPORT prismx::HRESULT D3DCompile(
         pEntrypoint, pTarget, Flags1, Flags2, ppCode, ppErrorMsgs);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D3DCompile2(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3DCompile2(
     const void* pSrcData,
     size_t SrcDataSize,
     const char* pSourceName,
@@ -59,7 +59,7 @@ PRISMX_DLLEXPORT prismx::HRESULT D3DCompile2(
         pSecondaryData, SecondaryDataSize, ppCode, ppErrorMsgs);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D3DDisassemble(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3DDisassemble(
     const void* pSrcData,
     size_t SrcDataSize,
     uint32_t Flags,

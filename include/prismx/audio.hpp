@@ -173,29 +173,39 @@ public:
 
     int32_t SetVolume(float Volume, uint32_t OperationSet = 0) override {
         (void)OperationSet;
+        std::lock_guard<std::mutex> lock(m_mutex);
         m_volume = std::clamp(Volume, 0.0f, 16.0f);
         return 0;
     }
 
     void GetVolume(float* pVolume) override {
-        if (pVolume) *pVolume = m_volume;
+        if (!pVolume) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        *pVolume = m_volume;
     }
 
     int32_t SetChannelVolumes(uint32_t Channels, const float* pVolumes, uint32_t OperationSet = 0) override {
         (void)OperationSet;
         if (!pVolumes || Channels == 0) return -1;
+        std::lock_guard<std::mutex> lock(m_mutex);
         m_channelVolumes.assign(pVolumes, pVolumes + Channels);
         return 0;
     }
 
     void DestroyVoice() override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         m_active = false;
+        m_playing = false;
         m_buffers.clear();
+        m_currentBufferIndex = 0;
+        m_currentSampleOffset = 0.0;
     }
 
     int32_t Start(uint32_t Flags = 0, uint32_t OperationSet = 0) override {
         (void)Flags;
         (void)OperationSet;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_active) return -1;
         m_playing = true;
         return 0;
     }
@@ -203,6 +213,7 @@ public:
     int32_t Stop(uint32_t Flags = 0, uint32_t OperationSet = 0) override {
         (void)Flags;
         (void)OperationSet;
+        std::lock_guard<std::mutex> lock(m_mutex);
         m_playing = false;
         return 0;
     }
@@ -211,6 +222,7 @@ public:
         (void)pBufferWMA;
         if (!pBuffer || !pBuffer->pAudioData || pBuffer->AudioBytes == 0) return -1;
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_active) return -1;
         m_buffers.push_back(*pBuffer);
         return 0;
     }
@@ -219,7 +231,8 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         m_buffers.clear();
         m_currentBufferIndex = 0;
-        m_currentSampleOffset = 0;
+        m_currentSampleOffset = 0.0;
+        m_exitLoopRequested = false;
         return 0;
     }
 
@@ -229,6 +242,7 @@ public:
 
     int32_t ExitLoop(uint32_t OperationSet = 0) override {
         (void)OperationSet;
+        std::lock_guard<std::mutex> lock(m_mutex);
         m_exitLoopRequested = true;
         return 0;
     }
@@ -237,7 +251,9 @@ public:
         (void)Flags;
         if (!pVoiceState) return;
         std::lock_guard<std::mutex> lock(m_mutex);
-        pVoiceState->BuffersQueued = static_cast<uint32_t>(m_buffers.size() - m_currentBufferIndex);
+        pVoiceState->BuffersQueued = (m_currentBufferIndex < m_buffers.size())
+            ? static_cast<uint32_t>(m_buffers.size() - m_currentBufferIndex)
+            : 0u;
         pVoiceState->SamplesPlayed = m_totalSamplesPlayed;
         if (m_currentBufferIndex < m_buffers.size()) {
             pVoiceState->pCurrentBufferContext = m_buffers[m_currentBufferIndex].pContext;
@@ -248,38 +264,59 @@ public:
 
     int32_t SetFrequencyRatio(float Ratio, uint32_t OperationSet = 0) override {
         (void)OperationSet;
+        std::lock_guard<std::mutex> lock(m_mutex);
         m_frequencyRatio = std::clamp(Ratio, 0.1f, m_maxFrequencyRatio);
         return 0;
     }
 
     void GetFrequencyRatio(float* pRatio) override {
-        if (pRatio) *pRatio = m_frequencyRatio;
+        if (!pRatio) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        *pRatio = m_frequencyRatio;
     }
 
-    bool IsPlaying() const { return m_playing && m_active; }
+    bool IsPlaying() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_playing && m_active;
+    }
     const WAVEFORMATEX& GetFormat() const { return m_format; }
 
     void MixInto(float* outputStereo, uint32_t frameCount, uint32_t targetSampleRate) {
+        if (!outputStereo || frameCount == 0 || targetSampleRate == 0) return;
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_playing || m_currentBufferIndex >= m_buffers.size()) return;
+        if (!m_active || !m_playing || m_currentBufferIndex >= m_buffers.size()) return;
+        if (m_format.nChannels == 0 || m_format.wBitsPerSample < 8 || m_format.nSamplesPerSec == 0) return;
+
+        const size_t bytesPerSample = static_cast<size_t>(m_format.wBitsPerSample / 8);
+        const size_t bytesPerFrame = bytesPerSample * static_cast<size_t>(m_format.nChannels);
+        if (bytesPerFrame == 0) return;
 
         float effectiveRatio = (static_cast<float>(m_format.nSamplesPerSec) / static_cast<float>(targetSampleRate)) * m_frequencyRatio;
 
         for (uint32_t f = 0; f < frameCount; ++f) {
             if (m_currentBufferIndex >= m_buffers.size()) break;
 
-            const auto& curBuf = m_buffers[m_currentBufferIndex];
-            size_t bytesPerFrame = (m_format.wBitsPerSample / 8) * m_format.nChannels;
+            auto& curBuf = m_buffers[m_currentBufferIndex];
             size_t totalFrames = curBuf.AudioBytes / bytesPerFrame;
+            if (totalFrames == 0) {
+                m_currentBufferIndex++;
+                m_currentSampleOffset = 0.0;
+                m_exitLoopRequested = false;
+                continue;
+            }
 
             size_t frameIndex = static_cast<size_t>(m_currentSampleOffset);
             if (frameIndex >= totalFrames) {
-                if (curBuf.LoopCount > 0 && !m_exitLoopRequested) {
-                    m_currentSampleOffset = curBuf.LoopBegin;
+                if (curBuf.LoopCount > 0 && !m_exitLoopRequested && curBuf.LoopBegin < totalFrames) {
+                    if (curBuf.LoopCount != XAUDIO2_LOOP_INFINITE) {
+                        curBuf.LoopCount--;
+                    }
+                    m_currentSampleOffset = static_cast<double>(curBuf.LoopBegin);
                     frameIndex = curBuf.LoopBegin;
                 } else {
                     m_currentBufferIndex++;
-                    m_currentSampleOffset = 0;
+                    m_currentSampleOffset = 0.0;
+                    m_exitLoopRequested = false;
                     if (m_currentBufferIndex >= m_buffers.size()) break;
                     continue;
                 }
@@ -295,8 +332,9 @@ public:
                     leftSample = s;
                     rightSample = s;
                 } else {
-                    leftSample = pcm[frameIndex * 2 + 0] / 32768.0f;
-                    rightSample = pcm[frameIndex * 2 + 1] / 32768.0f;
+                    size_t base = frameIndex * static_cast<size_t>(m_format.nChannels);
+                    leftSample = pcm[base + 0] / 32768.0f;
+                    rightSample = pcm[base + 1] / 32768.0f;
                 }
             } else if (m_format.wBitsPerSample == 32 && m_format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
                 const float* pcm = reinterpret_cast<const float*>(curBuf.pAudioData);
@@ -304,8 +342,9 @@ public:
                     leftSample = pcm[frameIndex];
                     rightSample = pcm[frameIndex];
                 } else {
-                    leftSample = pcm[frameIndex * 2 + 0];
-                    rightSample = pcm[frameIndex * 2 + 1];
+                    size_t base = frameIndex * static_cast<size_t>(m_format.nChannels);
+                    leftSample = pcm[base + 0];
+                    rightSample = pcm[base + 1];
                 }
             }
 
@@ -325,7 +364,7 @@ public:
     }
 
 private:
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     WAVEFORMATEX m_format;
     float m_maxFrequencyRatio{2.0f};
     float m_frequencyRatio{1.0f};
@@ -390,7 +429,7 @@ private:
 class PrismAudioEngineImpl : public IXAudio2 {
 public:
     PrismAudioEngineImpl() = default;
-    ~PrismAudioEngineImpl() override = default;
+    ~PrismAudioEngineImpl() = default;
 
     HRESULT QueryInterface(const GUID& riid, void** ppvObject) override {
         if (!ppvObject) return E_POINTER;
@@ -500,6 +539,7 @@ public:
         uint32_t sampleRate = 48000,
         float amplitude = 0.5f
     ) {
+        if (sampleRate == 0 || durationSec <= 0.0f) return {};
         size_t totalSamples = static_cast<size_t>(durationSec * sampleRate);
         std::vector<uint8_t> buffer(totalSamples * sizeof(int16_t));
         int16_t* pcm = reinterpret_cast<int16_t*>(buffer.data());

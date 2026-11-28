@@ -821,6 +821,20 @@ public:
 
         if (outBinds.empty() || !outBinds[0].Buffer) return;
 
+        auto getBoundFloatCount = [](const DML_BUFFER_BINDING& bind) -> size_t {
+            if (!bind.Buffer) return 0;
+            size_t availBytes = static_cast<size_t>(bind.SizeInBytes);
+            if (auto* resImpl = dynamic_cast<Prism3D12ResourceImpl*>(bind.Buffer)) {
+                size_t resSize = resImpl->GetSize();
+                if (bind.Offset >= resSize) return 0;
+                availBytes = std::min<size_t>(availBytes, resSize - static_cast<size_t>(bind.Offset));
+            }
+            return availBytes / sizeof(float);
+        };
+
+        const size_t outElems = getBoundFloatCount(outBinds[0]);
+        if (outElems == 0) return;
+
         // Execute tensor kernel directly into bound D3D12 resource buffer
         void* outPtr = nullptr;
         outBinds[0].Buffer->Map(0, nullptr, &outPtr);
@@ -830,45 +844,45 @@ public:
         switch (opData.type) {
             case DML_OPERATOR_TYPE::ELEMENT_WISE_RELU: {
                 if (!inBinds.empty() && inBinds[0].Buffer) {
+                    const size_t inElems = getBoundFloatCount(inBinds[0]);
+                    const size_t count = std::min(inElems, outElems);
                     void* inPtr = nullptr;
                     inBinds[0].Buffer->Map(0, nullptr, &inPtr);
-                    if (inPtr) {
+                    if (inPtr && count > 0) {
                         const float* pIn = reinterpret_cast<const float*>(static_cast<const uint8_t*>(inPtr) + inBinds[0].Offset);
-                        size_t count = inBinds[0].SizeInBytes / sizeof(float);
                         for (size_t i = 0; i < count; ++i) {
                             pOutFloat[i] = std::max(0.0f, pIn[i]);
                         }
-                        inBinds[0].Buffer->Unmap(0, nullptr);
                     }
+                    if (inPtr) inBinds[0].Buffer->Unmap(0, nullptr);
                 }
                 break;
             }
 
             case DML_OPERATOR_TYPE::ACTIVATION_SOFTMAX: {
                 if (!inBinds.empty() && inBinds[0].Buffer) {
+                    const size_t inElems = getBoundFloatCount(inBinds[0]);
+                    const size_t count = std::min(inElems, outElems);
                     void* inPtr = nullptr;
                     inBinds[0].Buffer->Map(0, nullptr, &inPtr);
-                    if (inPtr) {
+                    if (inPtr && count > 0) {
                         const float* pIn = reinterpret_cast<const float*>(static_cast<const uint8_t*>(inPtr) + inBinds[0].Offset);
-                        size_t count = inBinds[0].SizeInBytes / sizeof(float);
-                        if (count > 0) {
-                            float maxVal = pIn[0];
-                            for (size_t i = 1; i < count; ++i) {
-                                if (pIn[i] > maxVal) maxVal = pIn[i];
-                            }
-                            float sumExp = 0.0f;
+                        float maxVal = pIn[0];
+                        for (size_t i = 1; i < count; ++i) {
+                            if (pIn[i] > maxVal) maxVal = pIn[i];
+                        }
+                        float sumExp = 0.0f;
+                        for (size_t i = 0; i < count; ++i) {
+                            pOutFloat[i] = std::exp(pIn[i] - maxVal);
+                            sumExp += pOutFloat[i];
+                        }
+                        if (sumExp > 0.0f) {
                             for (size_t i = 0; i < count; ++i) {
-                                pOutFloat[i] = std::exp(pIn[i] - maxVal);
-                                sumExp += pOutFloat[i];
-                            }
-                            if (sumExp > 0.0f) {
-                                for (size_t i = 0; i < count; ++i) {
-                                    pOutFloat[i] /= sumExp;
-                                }
+                                pOutFloat[i] /= sumExp;
                             }
                         }
-                        inBinds[0].Buffer->Unmap(0, nullptr);
                     }
+                    if (inPtr) inBinds[0].Buffer->Unmap(0, nullptr);
                 }
                 break;
             }
@@ -876,12 +890,16 @@ public:
             case DML_OPERATOR_TYPE::GEMM: {
                 // Y = Alpha * (op(A) * op(B)) + Beta * C
                 if (inBinds.size() >= 2 && inBinds[0].Buffer && inBinds[1].Buffer) {
+                    const size_t aElems = getBoundFloatCount(inBinds[0]);
+                    const size_t bElems = getBoundFloatCount(inBinds[1]);
+                    const size_t cElems = (inBinds.size() >= 3 && inBinds[2].Buffer) ? getBoundFloatCount(inBinds[2]) : 0;
+
                     void* aPtr = nullptr;
                     void* bPtr = nullptr;
                     void* cPtr = nullptr;
                     inBinds[0].Buffer->Map(0, nullptr, &aPtr);
                     inBinds[1].Buffer->Map(0, nullptr, &bPtr);
-                    if (inBinds.size() >= 3 && inBinds[2].Buffer) {
+                    if (inBinds.size() >= 3 && inBinds[2].Buffer && cElems > 0) {
                         inBinds[2].Buffer->Map(0, nullptr, &cPtr);
                     }
 
@@ -903,32 +921,36 @@ public:
                         uint32_t K = transA ? aRows : aCols;
                         uint32_t N = transB ? bRows : bCols;
 
-                        for (uint32_t m = 0; m < M; ++m) {
-                            for (uint32_t n = 0; n < N; ++n) {
-                                float sum = 0.0f;
-                                for (uint32_t k = 0; k < K; ++k) {
-                                    float aVal = transA ? pA[k * M + m] : pA[m * K + k];
-                                    float bVal = transB ? pB[n * K + k] : pB[k * N + n];
-                                    sum += aVal * bVal;
-                                }
-
-                                float bias = 0.0f;
-                                if (pC) {
-                                    size_t cElements = inBinds[2].SizeInBytes / sizeof(float);
-                                    if (cElements == M * N) {
-                                        bias = pC[m * N + n];
-                                    } else if (cElements == N) {
-                                        bias = pC[n]; // Row broadcasting
-                                    } else if (cElements == 1) {
-                                        bias = pC[0]; // Scalar
+                        const size_t needA = static_cast<size_t>(M) * K;
+                        const size_t needB = static_cast<size_t>(K) * N;
+                        const size_t needOut = static_cast<size_t>(M) * N;
+                        if (needA <= aElems && needB <= bElems && needOut <= outElems) {
+                            for (uint32_t m = 0; m < M; ++m) {
+                                for (uint32_t n = 0; n < N; ++n) {
+                                    float sum = 0.0f;
+                                    for (uint32_t k = 0; k < K; ++k) {
+                                        float aVal = transA ? pA[static_cast<size_t>(k) * M + m] : pA[static_cast<size_t>(m) * K + k];
+                                        float bVal = transB ? pB[static_cast<size_t>(n) * K + k] : pB[static_cast<size_t>(k) * N + n];
+                                        sum += aVal * bVal;
                                     }
-                                }
 
-                                float res = opData.alpha * sum + opData.beta * bias;
-                                if (opData.fusedReLU) {
-                                    res = std::max(0.0f, res);
+                                    float bias = 0.0f;
+                                    if (pC) {
+                                        if (cElems >= needOut) {
+                                            bias = pC[static_cast<size_t>(m) * N + n];
+                                        } else if (cElems >= N) {
+                                            bias = pC[n]; // Row broadcasting
+                                        } else if (cElems >= 1) {
+                                            bias = pC[0]; // Scalar
+                                        }
+                                    }
+
+                                    float res = opData.alpha * sum + opData.beta * bias;
+                                    if (opData.fusedReLU) {
+                                        res = std::max(0.0f, res);
+                                    }
+                                    pOutFloat[static_cast<size_t>(m) * N + n] = res;
                                 }
-                                pOutFloat[m * N + n] = res;
                             }
                         }
                     }
@@ -941,14 +963,18 @@ public:
             }
 
             case DML_OPERATOR_TYPE::CONVOLUTION: {
-                // 2D Spatial Convolution
+                // 2D Spatial Convolution (supports grouped convolution: Filter [M, C_in/groups, Kh, Kw])
                 if (inBinds.size() >= 2 && inBinds[0].Buffer && inBinds[1].Buffer) {
+                    const size_t inElems = getBoundFloatCount(inBinds[0]);
+                    const size_t wElems = getBoundFloatCount(inBinds[1]);
+                    const size_t bElems = (inBinds.size() >= 3 && inBinds[2].Buffer) ? getBoundFloatCount(inBinds[2]) : 0;
+
                     void* inPtr = nullptr;
                     void* wPtr = nullptr;
                     void* bPtr = nullptr;
                     inBinds[0].Buffer->Map(0, nullptr, &inPtr);
                     inBinds[1].Buffer->Map(0, nullptr, &wPtr);
-                    if (inBinds.size() >= 3 && inBinds[2].Buffer) {
+                    if (inBinds.size() >= 3 && inBinds[2].Buffer && bElems > 0) {
                         inBinds[2].Buffer->Map(0, nullptr, &bPtr);
                     }
 
@@ -972,36 +998,52 @@ public:
                         uint32_t H_out = (opData.outputSizes.size() >= 4) ? opData.outputSizes[2] : 1;
                         uint32_t W_out = (opData.outputSizes.size() >= 4) ? opData.outputSizes[3] : 1;
 
-                        for (uint32_t n = 0; n < N_batch; ++n) {
-                            for (uint32_t m = 0; m < M_out; ++m) {
-                                float bias = pB ? pB[m] : 0.0f;
-                                for (uint32_t oh = 0; oh < H_out; ++oh) {
-                                    for (uint32_t ow = 0; ow < W_out; ++ow) {
-                                        float sum = 0.0f;
-                                        int startH = static_cast<int>(oh * opData.strideH) - static_cast<int>(opData.padH);
-                                        int startW = static_cast<int>(ow * opData.strideW) - static_cast<int>(opData.padW);
+                        uint32_t groups = std::max(1u, opData.groupCount);
+                        if (C_in > 0 && M_out > 0 && (C_in % groups) == 0 && (M_out % groups) == 0) {
+                            uint32_t cPerGroup = C_in / groups;
+                            uint32_t mPerGroup = M_out / groups;
 
-                                        for (uint32_t c = 0; c < C_in; ++c) {
-                                            for (uint32_t kh = 0; kh < Kh; ++kh) {
-                                                for (uint32_t kw = 0; kw < Kw; ++kw) {
-                                                    int ih = startH + kh;
-                                                    int iw = startW + kw;
-                                                    if (ih >= 0 && ih < static_cast<int>(H_in) &&
-                                                        iw >= 0 && iw < static_cast<int>(W_in)) {
-                                                        size_t inIdx = ((n * C_in + c) * H_in + ih) * W_in + iw;
-                                                        size_t wIdx = ((m * C_in + c) * Kh + kh) * Kw + kw;
-                                                        sum += pIn[inIdx] * pW[wIdx];
+                            size_t needIn = static_cast<size_t>(N_batch) * C_in * H_in * W_in;
+                            size_t needW = static_cast<size_t>(M_out) * cPerGroup * Kh * Kw;
+                            size_t needOut = static_cast<size_t>(N_batch) * M_out * H_out * W_out;
+                            bool biasOk = (!pB || bElems >= M_out);
+
+                            if (needIn <= inElems && needW <= wElems && needOut <= outElems && biasOk) {
+                                for (uint32_t n = 0; n < N_batch; ++n) {
+                                    for (uint32_t m = 0; m < M_out; ++m) {
+                                        uint32_t g = m / mPerGroup;
+                                        uint32_t cBase = g * cPerGroup;
+                                        float bias = pB ? pB[m] : 0.0f;
+                                        for (uint32_t oh = 0; oh < H_out; ++oh) {
+                                            for (uint32_t ow = 0; ow < W_out; ++ow) {
+                                                float sum = 0.0f;
+                                                int startH = static_cast<int>(oh * opData.strideH) - static_cast<int>(opData.padH);
+                                                int startW = static_cast<int>(ow * opData.strideW) - static_cast<int>(opData.padW);
+
+                                                for (uint32_t cg = 0; cg < cPerGroup; ++cg) {
+                                                    uint32_t c = cBase + cg;
+                                                    for (uint32_t kh = 0; kh < Kh; ++kh) {
+                                                        for (uint32_t kw = 0; kw < Kw; ++kw) {
+                                                            int ih = startH + static_cast<int>(kh);
+                                                            int iw = startW + static_cast<int>(kw);
+                                                            if (ih >= 0 && ih < static_cast<int>(H_in) &&
+                                                                iw >= 0 && iw < static_cast<int>(W_in)) {
+                                                                size_t inIdx = ((static_cast<size_t>(n) * C_in + c) * H_in + static_cast<size_t>(ih)) * W_in + static_cast<size_t>(iw);
+                                                                size_t wIdx = ((static_cast<size_t>(m) * cPerGroup + cg) * Kh + kh) * Kw + kw;
+                                                                sum += pIn[inIdx] * pW[wIdx];
+                                                            }
+                                                        }
                                                     }
                                                 }
+
+                                                float val = sum + bias;
+                                                if (opData.fusedReLU) {
+                                                    val = std::max(0.0f, val);
+                                                }
+                                                size_t outIdx = ((static_cast<size_t>(n) * M_out + m) * H_out + oh) * W_out + ow;
+                                                pOutFloat[outIdx] = val;
                                             }
                                         }
-
-                                        float val = sum + bias;
-                                        if (opData.fusedReLU) {
-                                            val = std::max(0.0f, val);
-                                        }
-                                        size_t outIdx = ((n * M_out + m) * H_out + oh) * W_out + ow;
-                                        pOutFloat[outIdx] = val;
                                     }
                                 }
                             }
@@ -1019,6 +1061,12 @@ public:
                 // Y = ((X - Mean) / sqrt(Var + Epsilon)) * Scale + Bias
                 if (inBinds.size() >= 5 && inBinds[0].Buffer && inBinds[1].Buffer &&
                     inBinds[2].Buffer && inBinds[3].Buffer && inBinds[4].Buffer) {
+                    const size_t xElems = getBoundFloatCount(inBinds[0]);
+                    const size_t meanElems = getBoundFloatCount(inBinds[1]);
+                    const size_t varElems = getBoundFloatCount(inBinds[2]);
+                    const size_t scaleElems = getBoundFloatCount(inBinds[3]);
+                    const size_t biasElems = getBoundFloatCount(inBinds[4]);
+
                     void* xPtr = nullptr;
                     void* meanPtr = nullptr;
                     void* varPtr = nullptr;
@@ -1042,19 +1090,23 @@ public:
                         uint32_t H = (opData.inputSizes.size() >= 4) ? opData.inputSizes[2] : 1;
                         uint32_t W = (opData.inputSizes.size() >= 4) ? opData.inputSizes[3] : 1;
 
-                        for (uint32_t n = 0; n < N; ++n) {
-                            for (uint32_t c = 0; c < C; ++c) {
-                                float mean = pMean[c];
-                                float var = pVar[c];
-                                float scale = pScale[c];
-                                float bias = pBias[c];
-                                float invStd = 1.0f / std::sqrt(var + opData.epsilon);
+                        const size_t needX = static_cast<size_t>(N) * C * H * W;
+                        if (needX <= xElems && needX <= outElems &&
+                            C <= meanElems && C <= varElems && C <= scaleElems && C <= biasElems) {
+                            for (uint32_t n = 0; n < N; ++n) {
+                                for (uint32_t c = 0; c < C; ++c) {
+                                    float mean = pMean[c];
+                                    float var = pVar[c];
+                                    float scale = pScale[c];
+                                    float bias = pBias[c];
+                                    float invStd = 1.0f / std::sqrt(std::max(0.0f, var) + opData.epsilon);
 
-                                for (uint32_t hw = 0; hw < H * W; ++hw) {
-                                    size_t idx = (n * C + c) * (H * W) + hw;
-                                    float val = ((pX[idx] - mean) * invStd) * scale + bias;
-                                    if (opData.fusedReLU) val = std::max(0.0f, val);
-                                    pOutFloat[idx] = val;
+                                    for (uint32_t hw = 0; hw < H * W; ++hw) {
+                                        size_t idx = (static_cast<size_t>(n) * C + c) * (static_cast<size_t>(H) * W) + hw;
+                                        float val = ((pX[idx] - mean) * invStd) * scale + bias;
+                                        if (opData.fusedReLU) val = std::max(0.0f, val);
+                                        pOutFloat[idx] = val;
+                                    }
                                 }
                             }
                         }
@@ -1072,14 +1124,16 @@ public:
             case DML_OPERATOR_TYPE::ELEMENT_WISE_ADD:
             case DML_OPERATOR_TYPE::ELEMENT_WISE_MULTIPLY: {
                 if (inBinds.size() >= 2 && inBinds[0].Buffer && inBinds[1].Buffer) {
+                    const size_t aElems = getBoundFloatCount(inBinds[0]);
+                    const size_t bElems = getBoundFloatCount(inBinds[1]);
+                    const size_t count = std::min({ aElems, bElems, outElems });
                     void* aPtr = nullptr;
                     void* bPtr = nullptr;
                     inBinds[0].Buffer->Map(0, nullptr, &aPtr);
                     inBinds[1].Buffer->Map(0, nullptr, &bPtr);
-                    if (aPtr && bPtr) {
+                    if (aPtr && bPtr && count > 0) {
                         const float* pA = reinterpret_cast<const float*>(static_cast<const uint8_t*>(aPtr) + inBinds[0].Offset);
                         const float* pB = reinterpret_cast<const float*>(static_cast<const uint8_t*>(bPtr) + inBinds[1].Offset);
-                        size_t count = std::min(inBinds[0].SizeInBytes, inBinds[1].SizeInBytes) / sizeof(float);
                         bool isAdd = (opData.type == DML_OPERATOR_TYPE::ELEMENT_WISE_ADD);
                         for (size_t i = 0; i < count; ++i) {
                             pOutFloat[i] = isAdd ? (pA[i] + pB[i]) : (pA[i] * pB[i]);

@@ -462,6 +462,14 @@ public:
 // 5. Concrete Implementation Classes
 // ============================================================================
 
+// Internal non-COM mixin for type-safe polymorphic command list execution
+class IPrismCommandListExecutable {
+public:
+    virtual ~IPrismCommandListExecutable() = default;
+    virtual bool PrismIsOpen() const noexcept = 0;
+    virtual uint64_t PrismExecuteRecordedCommands() = 0;
+};
+
 class Prism3D12FenceImpl : public ID3D12Fence {
 private:
     std::atomic<uint32_t> m_refCount{ 1 };
@@ -581,7 +589,18 @@ public:
         if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
             allocSize = static_cast<size_t>(desc.Width);
         } else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-            allocSize = static_cast<size_t>(desc.Width) * desc.Height * 4; // 32-bpp BGRA/RGBA
+            size_t bpp = 4;
+            switch (desc.Format) {
+                case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+                case DXGI_FORMAT_R32G32B32A32_FLOAT: bpp = 16; break;
+                case DXGI_FORMAT_R32G32B32_FLOAT:    bpp = 12; break;
+                case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                case DXGI_FORMAT_R16G16B16A16_UNORM:
+                case DXGI_FORMAT_R32G32_FLOAT:       bpp = 8;  break;
+                case DXGI_FORMAT_R16_UINT:           bpp = 2;  break;
+                default:                             bpp = 4;  break;
+            }
+            allocSize = static_cast<size_t>(desc.Width) * desc.Height * bpp;
         }
         if (allocSize > 0) {
             m_memory.resize(allocSize, 0);
@@ -682,22 +701,142 @@ public:
 };
 
 class Prism3D12DescriptorHeapImpl : public ID3D12DescriptorHeap {
+public:
+    struct DescriptorEntry {
+        ID3D12Resource* pResource{ nullptr };
+        DXGI_FORMAT format{ DXGI_FORMAT_UNKNOWN };
+        uint8_t isRTV{ 0 };
+        uint8_t isDSV{ 0 };
+        uint16_t reservedFlags{ 0 };
+        uint32_t magic{ 0x50525844u }; // 'PRXD'
+        uint32_t slotIndex{ 0 };
+        uint64_t reserved{ 0 };
+    };
+    static_assert(sizeof(DescriptorEntry) == 32, "DescriptorEntry must match 32-byte increment size");
+
 private:
     std::atomic<uint32_t> m_refCount{ 1 };
     ID3D12Device* m_pDevice{ nullptr };
     D3D12_DESCRIPTOR_HEAP_DESC m_desc{};
-    struct Entry {
-        ID3D12Resource* pResource{ nullptr };
-        bool isRTV{ false };
-        bool isDSV{ false };
-        DXGI_FORMAT format{ DXGI_FORMAT_UNKNOWN };
-    };
-    std::vector<Entry> m_entries;
+    std::vector<DescriptorEntry> m_entries;
+
+    static std::mutex& HeapRegistryMutex() {
+        static std::mutex s_mtx;
+        return s_mtx;
+    }
+
+    static std::vector<Prism3D12DescriptorHeapImpl*>& LiveHeaps() {
+        static std::vector<Prism3D12DescriptorHeapImpl*> s_heaps;
+        return s_heaps;
+    }
 
 public:
     Prism3D12DescriptorHeapImpl(ID3D12Device* pDev, const D3D12_DESCRIPTOR_HEAP_DESC& desc)
         : m_pDevice(pDev), m_desc(desc) {
         m_entries.resize(desc.NumDescriptors);
+        for (uint32_t i = 0; i < desc.NumDescriptors; ++i) {
+            m_entries[i].slotIndex = i;
+        }
+        std::lock_guard<std::mutex> lock(HeapRegistryMutex());
+        LiveHeaps().push_back(this);
+    }
+
+    ~Prism3D12DescriptorHeapImpl() {
+        std::lock_guard<std::mutex> lock(HeapRegistryMutex());
+        auto& heaps = LiveHeaps();
+        auto it = std::find(heaps.begin(), heaps.end(), this);
+        if (it != heaps.end()) {
+            heaps.erase(it);
+        }
+    }
+
+    static constexpr uint32_t GetDescriptorIncrementSize() noexcept {
+        return static_cast<uint32_t>(sizeof(DescriptorEntry));
+    }
+
+    static DescriptorEntry* ResolveDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) noexcept {
+        if (handle.ptr == 0) return nullptr;
+        std::lock_guard<std::mutex> lock(HeapRegistryMutex());
+        for (auto* heap : LiveHeaps()) {
+            if (!heap || heap->m_entries.empty()) continue;
+            uintptr_t base = reinterpret_cast<uintptr_t>(heap->m_entries.data());
+            uintptr_t end  = base + heap->m_entries.size() * sizeof(DescriptorEntry);
+            if (handle.ptr >= base && handle.ptr < end) {
+                uintptr_t offset = handle.ptr - base;
+                if ((offset % sizeof(DescriptorEntry)) == 0) {
+                    return &heap->m_entries[offset / sizeof(DescriptorEntry)];
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    static void ExecuteClearRTV(D3D12_CPU_DESCRIPTOR_HANDLE handle, const float colorRGBA[4]) noexcept {
+        if (!colorRGBA) return;
+        auto* entry = ResolveDescriptorHandle(handle);
+        if (!entry || !entry->isRTV || !entry->pResource) return;
+        auto* res = dynamic_cast<Prism3D12ResourceImpl*>(entry->pResource);
+        if (!res || !res->GetData() || res->GetSize() < 4) return;
+
+        uint8_t r = static_cast<uint8_t>(std::clamp(colorRGBA[0] * 255.0f, 0.0f, 255.0f));
+        uint8_t g = static_cast<uint8_t>(std::clamp(colorRGBA[1] * 255.0f, 0.0f, 255.0f));
+        uint8_t b = static_cast<uint8_t>(std::clamp(colorRGBA[2] * 255.0f, 0.0f, 255.0f));
+        uint8_t a = static_cast<uint8_t>(std::clamp(colorRGBA[3] * 255.0f, 0.0f, 255.0f));
+
+        DXGI_FORMAT fmt = entry->format;
+        if (fmt == DXGI_FORMAT_UNKNOWN) fmt = res->GetDesc().Format;
+
+        if (fmt == DXGI_FORMAT_R32G32B32A32_FLOAT || fmt == DXGI_FORMAT_R32G32B32A32_TYPELESS) {
+            auto* pF = reinterpret_cast<float*>(res->GetData());
+            size_t pixelCount = res->GetSize() / (4 * sizeof(float));
+            for (size_t i = 0; i < pixelCount; ++i) {
+                pF[i * 4 + 0] = colorRGBA[0];
+                pF[i * 4 + 1] = colorRGBA[1];
+                pF[i * 4 + 2] = colorRGBA[2];
+                pF[i * 4 + 3] = colorRGBA[3];
+            }
+            return;
+        }
+
+        uint32_t pixel32 = 0;
+        if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+            fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS || fmt == DXGI_FORMAT_R8G8B8A8_UINT) {
+            pixel32 = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) |
+                      (static_cast<uint32_t>(g) << 8)  | static_cast<uint32_t>(r);
+        } else {
+            pixel32 = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
+                      (static_cast<uint32_t>(g) << 8)  | static_cast<uint32_t>(b);
+        }
+        auto* p32 = reinterpret_cast<uint32_t*>(res->GetData());
+        size_t count = res->GetSize() / sizeof(uint32_t);
+        for (size_t i = 0; i < count; ++i) {
+            p32[i] = pixel32;
+        }
+    }
+
+    static void ExecuteClearDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, float depth, uint8_t stencil) noexcept {
+        auto* entry = ResolveDescriptorHandle(handle);
+        if (!entry || !entry->isDSV || !entry->pResource) return;
+        auto* res = dynamic_cast<Prism3D12ResourceImpl*>(entry->pResource);
+        if (!res || !res->GetData() || res->GetSize() < 4) return;
+
+        DXGI_FORMAT fmt = entry->format;
+        if (fmt == DXGI_FORMAT_UNKNOWN) fmt = res->GetDesc().Format;
+
+        size_t count = res->GetSize() / sizeof(uint32_t);
+        if (fmt == DXGI_FORMAT_D24_UNORM_S8_UINT) {
+            uint32_t d24 = static_cast<uint32_t>(std::clamp(depth, 0.0f, 1.0f) * 16777215.0f + 0.5f);
+            uint32_t packed = (d24 << 8) | static_cast<uint32_t>(stencil);
+            auto* p32 = reinterpret_cast<uint32_t*>(res->GetData());
+            for (size_t i = 0; i < count; ++i) {
+                p32[i] = packed;
+            }
+        } else {
+            auto* pF = reinterpret_cast<float*>(res->GetData());
+            for (size_t i = 0; i < count; ++i) {
+                pF[i] = depth;
+            }
+        }
     }
 
     int32_t QueryInterface(const IID& riid, void** ppv) override {
@@ -731,16 +870,17 @@ public:
 
     D3D12_DESCRIPTOR_HEAP_DESC GetDesc() override { return m_desc; }
     D3D12_CPU_DESCRIPTOR_HANDLE GetCPUDescriptorHandleForHeapStart() override {
-        return D3D12_CPU_DESCRIPTOR_HANDLE{ reinterpret_cast<size_t>(this) };
+        return D3D12_CPU_DESCRIPTOR_HANDLE{ reinterpret_cast<size_t>(m_entries.data()) };
     }
     D3D12_GPU_DESCRIPTOR_HANDLE GetGPUDescriptorHandleForHeapStart() override {
-        return D3D12_GPU_DESCRIPTOR_HANDLE{ reinterpret_cast<uint64_t>(this) };
+        return D3D12_GPU_DESCRIPTOR_HANDLE{ reinterpret_cast<uint64_t>(m_entries.data()) };
     }
 
     void SetRTV(uint32_t index, ID3D12Resource* pRes, DXGI_FORMAT fmt) {
         if (index < m_entries.size()) {
             m_entries[index].pResource = pRes;
-            m_entries[index].isRTV = true;
+            m_entries[index].isRTV = 1;
+            m_entries[index].isDSV = 0;
             m_entries[index].format = fmt;
         }
     }
@@ -748,7 +888,8 @@ public:
     void SetDSV(uint32_t index, ID3D12Resource* pRes, DXGI_FORMAT fmt) {
         if (index < m_entries.size()) {
             m_entries[index].pResource = pRes;
-            m_entries[index].isDSV = true;
+            m_entries[index].isRTV = 0;
+            m_entries[index].isDSV = 1;
             m_entries[index].format = fmt;
         }
     }
@@ -846,7 +987,7 @@ public:
 };
 
 // Command List implementation
-class Prism3D12GraphicsCommandListImpl : public ID3D12GraphicsCommandList {
+class Prism3D12GraphicsCommandListImpl : public ID3D12GraphicsCommandList, public IPrismCommandListExecutable {
 public:
     enum class CommandType {
         TransitionBarrier,
@@ -891,9 +1032,32 @@ private:
     bool m_isOpen{ true };
     std::vector<Command> m_commands;
 
+    // Bound pipeline state (reset by ClearState without wiping m_commands)
+    ID3D12PipelineState* m_currentPso{ nullptr };
+    ID3D12RootSignature* m_currentRootSig{ nullptr };
+    D3D_PRIMITIVE_TOPOLOGY m_currentTopology{ D3D_PRIMITIVE_TOPOLOGY_UNDEFINED };
+    D3D12_VIEWPORT m_currentViewport{};
+    D3D12_RECT m_currentScissor{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_currentRtv{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_currentDsv{};
+    D3D12_VERTEX_BUFFER_VIEW m_currentVbView{};
+    D3D12_INDEX_BUFFER_VIEW m_currentIbView{};
+
+    void ResetPipelineState(ID3D12PipelineState* pInitialState) noexcept {
+        m_currentPso = pInitialState;
+        m_currentRootSig = nullptr;
+        m_currentTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        m_currentViewport = {};
+        m_currentScissor = {};
+        m_currentRtv = {};
+        m_currentDsv = {};
+        m_currentVbView = {};
+        m_currentIbView = {};
+    }
+
 public:
-    Prism3D12GraphicsCommandListImpl(ID3D12Device* pDev, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* pAlloc)
-        : m_pDevice(pDev), m_pAllocator(pAlloc), m_type(type) {}
+    Prism3D12GraphicsCommandListImpl(ID3D12Device* pDev, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* pAlloc, ID3D12PipelineState* pInitialState = nullptr)
+        : m_pDevice(pDev), m_pAllocator(pAlloc), m_type(type), m_currentPso(pInitialState) {}
 
     int32_t QueryInterface(const IID& riid, void** ppv) override {
         if (!ppv) return -1;
@@ -932,15 +1096,23 @@ public:
         return 0;
     }
 
-    int32_t Reset(ID3D12CommandAllocator* pAllocator, ID3D12PipelineState*) override {
+    int32_t Reset(ID3D12CommandAllocator* pAllocator, ID3D12PipelineState* pInitialState) override {
         m_pAllocator = pAllocator;
         m_commands.clear();
+        ResetPipelineState(pInitialState);
         m_isOpen = true;
         return 0;
     }
 
-    void ClearState(ID3D12PipelineState*) override {
-        m_commands.clear();
+    void ClearState(ID3D12PipelineState* pPipelineState) override {
+        // Reset bound pipeline state without wiping already-recorded commands
+        ResetPipelineState(pPipelineState);
+        if (m_isOpen && pPipelineState) {
+            Command cmd{};
+            cmd.type = CommandType::SetPipelineState;
+            cmd.pso = pPipelineState;
+            m_commands.push_back(cmd);
+        }
     }
 
     void ResourceBarrier(uint32_t NumBarriers, const D3D12_RESOURCE_BARRIER* pBarriers) override {
@@ -957,6 +1129,7 @@ public:
 
     void RSSetViewports(uint32_t NumViewports, const D3D12_VIEWPORT* pViewports) override {
         if (!m_isOpen || NumViewports == 0 || !pViewports) return;
+        m_currentViewport = pViewports[0];
         Command cmd{};
         cmd.type = CommandType::SetViewport;
         cmd.viewport = pViewports[0];
@@ -965,6 +1138,7 @@ public:
 
     void RSSetScissorRects(uint32_t NumRects, const D3D12_RECT* pRects) override {
         if (!m_isOpen || NumRects == 0 || !pRects) return;
+        m_currentScissor = pRects[0];
         Command cmd{};
         cmd.type = CommandType::SetScissor;
         cmd.scissor = pRects[0];
@@ -977,9 +1151,11 @@ public:
         cmd.type = CommandType::SetRenderTargets;
         if (NumRenderTargetDescriptors > 0 && pRenderTargetDescriptors) {
             cmd.rtv = pRenderTargetDescriptors[0];
+            m_currentRtv = cmd.rtv;
         }
         if (pDepthStencilDescriptor) {
             cmd.dsv = *pDepthStencilDescriptor;
+            m_currentDsv = cmd.dsv;
         }
         m_commands.push_back(cmd);
     }
@@ -1005,6 +1181,7 @@ public:
 
     void IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology) override {
         if (!m_isOpen) return;
+        m_currentTopology = PrimitiveTopology;
         Command cmd{};
         cmd.type = CommandType::SetTopology;
         cmd.topology = PrimitiveTopology;
@@ -1013,6 +1190,7 @@ public:
 
     void IASetVertexBuffers(uint32_t, uint32_t NumViews, const D3D12_VERTEX_BUFFER_VIEW* pViews) override {
         if (!m_isOpen || NumViews == 0 || !pViews) return;
+        m_currentVbView = pViews[0];
         Command cmd{};
         cmd.type = CommandType::SetVertexBuffer;
         cmd.vbView = pViews[0];
@@ -1021,16 +1199,21 @@ public:
 
     void IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* pView) override {
         if (!m_isOpen || !pView) return;
+        m_currentIbView = *pView;
         Command cmd{};
         cmd.type = CommandType::SetIndexBuffer;
         cmd.ibView = *pView;
         m_commands.push_back(cmd);
     }
 
-    void SetGraphicsRootSignature(ID3D12RootSignature*) override {}
+    void SetGraphicsRootSignature(ID3D12RootSignature* pRootSig) override {
+        if (!m_isOpen) return;
+        m_currentRootSig = pRootSig;
+    }
 
     void SetPipelineState(ID3D12PipelineState* pPipelineState) override {
         if (!m_isOpen || !pPipelineState) return;
+        m_currentPso = pPipelineState;
         Command cmd{};
         cmd.type = CommandType::SetPipelineState;
         cmd.pso = pPipelineState;
@@ -1058,6 +1241,29 @@ public:
 
     const std::vector<Command>& GetRecordedCommands() const { return m_commands; }
     bool IsOpen() const { return m_isOpen; }
+    ID3D12PipelineState* GetCurrentPipelineState() const noexcept { return m_currentPso; }
+    D3D_PRIMITIVE_TOPOLOGY GetCurrentTopology() const noexcept { return m_currentTopology; }
+
+    bool PrismIsOpen() const noexcept override { return m_isOpen; }
+
+    uint64_t PrismExecuteRecordedCommands() override {
+        uint64_t executed = 0;
+        for (const auto& cmd : m_commands) {
+            if (cmd.type == CommandType::TransitionBarrier) {
+                if (cmd.barrier.pResource) {
+                    if (auto* res = dynamic_cast<Prism3D12ResourceImpl*>(cmd.barrier.pResource)) {
+                        res->SetCurrentState(cmd.barrier.StateAfter);
+                    }
+                }
+            } else if (cmd.type == CommandType::ClearRTV) {
+                Prism3D12DescriptorHeapImpl::ExecuteClearRTV(cmd.rtv, cmd.clearColor);
+            } else if (cmd.type == CommandType::ClearDSV) {
+                Prism3D12DescriptorHeapImpl::ExecuteClearDSV(cmd.dsv, cmd.clearDepth, cmd.clearStencil);
+            }
+            ++executed;
+        }
+        return executed;
+    }
 };
 
 // Command Queue implementation
@@ -1106,21 +1312,12 @@ public:
     void ExecuteCommandLists(uint32_t NumCommandLists, ID3D12CommandList* const* ppCommandLists) override {
         if (NumCommandLists == 0 || !ppCommandLists) return;
 
-        // Process recorded command lists against the hardware/software pipeline
+        // Polymorphic, type-safe command list execution across Graphics/Raytracing/CommandList7+
         for (uint32_t i = 0; i < NumCommandLists; ++i) {
-            auto* cmdList = static_cast<Prism3D12GraphicsCommandListImpl*>(ppCommandLists[i]);
-            if (!cmdList || cmdList->IsOpen()) continue; // Closed command lists only
-
-            const auto& commands = cmdList->GetRecordedCommands();
-            for (const auto& cmd : commands) {
-                if (cmd.type == Prism3D12GraphicsCommandListImpl::CommandType::TransitionBarrier) {
-                    if (cmd.barrier.pResource) {
-                        auto* res = static_cast<Prism3D12ResourceImpl*>(cmd.barrier.pResource);
-                        res->SetCurrentState(cmd.barrier.StateAfter);
-                    }
-                }
-                m_lastExecutedCommandsCount++;
-            }
+            if (!ppCommandLists[i]) continue;
+            auto* exec = dynamic_cast<IPrismCommandListExecutable*>(ppCommandLists[i]);
+            if (!exec || exec->PrismIsOpen()) continue; // Closed command lists only
+            m_lastExecutedCommandsCount += exec->PrismExecuteRecordedCommands();
         }
 
 #if __has_include("dxgkrnl.hpp")
@@ -1159,8 +1356,12 @@ public:
         if (m_pAdapter) m_pAdapter->AddRef();
     }
 
-    ~Prism3D12DeviceImpl() override {
+    ~Prism3D12DeviceImpl() {
         if (m_pAdapter) m_pAdapter->Release();
+    }
+
+    uint32_t GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) const noexcept {
+        return Prism3D12DescriptorHeapImpl::GetDescriptorIncrementSize();
     }
 
     D3D_FEATURE_LEVEL GetFeatureLevel() const noexcept { return m_featureLevel; }
@@ -1237,17 +1438,23 @@ public:
     }
 
     void CreateRenderTargetView(ID3D12Resource* pResource, const D3D12_RENDER_TARGET_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
-        if (!DestDescriptor.ptr) return;
-        auto* heap = reinterpret_cast<Prism3D12DescriptorHeapImpl*>(DestDescriptor.ptr);
+        auto* entry = Prism3D12DescriptorHeapImpl::ResolveDescriptorHandle(DestDescriptor);
+        if (!entry) return;
         DXGI_FORMAT fmt = pDesc ? pDesc->Format : (pResource ? pResource->GetDesc().Format : DXGI_FORMAT_B8G8R8A8_UNORM);
-        heap->SetRTV(0, pResource, fmt);
+        entry->pResource = pResource;
+        entry->isRTV = 1;
+        entry->isDSV = 0;
+        entry->format = fmt;
     }
 
     void CreateDepthStencilView(ID3D12Resource* pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override {
-        if (!DestDescriptor.ptr) return;
-        auto* heap = reinterpret_cast<Prism3D12DescriptorHeapImpl*>(DestDescriptor.ptr);
+        auto* entry = Prism3D12DescriptorHeapImpl::ResolveDescriptorHandle(DestDescriptor);
+        if (!entry) return;
         DXGI_FORMAT fmt = pDesc ? pDesc->Format : (pResource ? pResource->GetDesc().Format : DXGI_FORMAT_D32_FLOAT);
-        heap->SetDSV(0, pResource, fmt);
+        entry->pResource = pResource;
+        entry->isRTV = 0;
+        entry->isDSV = 1;
+        entry->format = fmt;
     }
 };
 

@@ -12,7 +12,7 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT prismx::HRESULT DirectInput8Create(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL DirectInput8Create(
     void* hinst,
     uint32_t dwVersion,
     const prismx::IID& riidltf,

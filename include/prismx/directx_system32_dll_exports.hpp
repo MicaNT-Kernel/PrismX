@@ -82,7 +82,7 @@ public:
         dxgi_device4_ = new Dxgi16::PrismDXGIDevice4Impl(owned_factory7_);
     }
 
-    ~PrismD3D11DeviceCanonicalComImpl() override {
+    ~PrismD3D11DeviceCanonicalComImpl() {
         if (dxgi_device4_) {
             dxgi_device4_->Release();
             dxgi_device4_ = nullptr;
@@ -91,6 +91,12 @@ public:
             owned_factory7_->Release();
             owned_factory7_ = nullptr;
         }
+    }
+
+    uint32_t Release() override {
+        uint32_t count = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (count == 0) delete this;
+        return count;
     }
 
     int32_t QueryInterface(const IID& riid, void** ppvObject) override {
@@ -135,14 +141,11 @@ inline HRESULT Export_CreateDXGIFactory2(uint32_t Flags, const IID& riid, void**
 
 inline HRESULT Export_DXGIGetDebugInterface1(uint32_t /*Flags*/, const IID& riid, void** pDebug) {
     if (!pDebug) return E_POINTER;
-    auto* factory = new Dxgi16::PrismDXGIFactory7Impl(0x01);
-    HRESULT hr = factory->QueryInterface(riid, pDebug);
-    if (FAILED(hr)) {
-        *pDebug = static_cast<Dxgi16::IDXGIFactory7*>(factory);
-        return S_OK;
-    }
-    factory->Release();
-    return S_OK;
+    *pDebug = nullptr;
+    auto* dbg = new Dxgi16::PrismDXGIDebug1Impl();
+    HRESULT hr = dbg->QueryInterface(riid, pDebug);
+    dbg->Release();
+    return hr;
 }
 
 inline HRESULT Export_DXGIDeclareAdapterRemovalSupport() {

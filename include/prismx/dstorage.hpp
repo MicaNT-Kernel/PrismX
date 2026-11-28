@@ -660,7 +660,7 @@ private:
     };
 
     std::vector<EnqueuedItem> m_items;
-    PrismStorageCustomDecompressionQueueImpl* m_customQueue{ nullptr };
+    ComPtr<PrismStorageCustomDecompressionQueueImpl> m_customQueue;
 
     std::atomic<uint64_t> m_bytesTransferred{ 0 };
     std::atomic<uint64_t> m_decompressedBytes{ 0 };
@@ -776,20 +776,41 @@ public:
                     pRes = req.Destination.Buffer.Resource;
                     if (pRes) {
                         void* mapped = nullptr;
-                        pRes->Map(0, nullptr, &mapped);
-                        if (mapped) {
-                            pDst = static_cast<uint8_t*>(mapped) + req.Destination.Buffer.Offset;
-                            dstCapacity = req.Destination.Buffer.Size;
+                        if (SUCCEEDED(pRes->Map(0, nullptr, &mapped)) && mapped) {
+                            size_t resSize = 0;
+                            if (auto* resImpl = dynamic_cast<Prism3D12ResourceImpl*>(pRes)) {
+                                resSize = resImpl->GetSize();
+                            } else {
+                                resSize = static_cast<size_t>(pRes->GetDesc().Width);
+                            }
+                            if (req.Destination.Buffer.Offset <= resSize) {
+                                size_t avail = resSize - static_cast<size_t>(req.Destination.Buffer.Offset);
+                                uint32_t clamped = static_cast<uint32_t>(std::min<size_t>(req.Destination.Buffer.Size, avail));
+                                if (clamped > 0) {
+                                    pDst = static_cast<uint8_t*>(mapped) + req.Destination.Buffer.Offset;
+                                    dstCapacity = clamped;
+                                }
+                            }
                         }
                     }
                 } else if (req.Options.DestinationType == DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION) {
                     pRes = req.Destination.Texture.Resource;
                     if (pRes) {
                         void* mapped = nullptr;
-                        pRes->Map(req.Destination.Texture.SubresourceIndex, nullptr, &mapped);
-                        if (mapped) {
-                            pDst = mapped;
-                            dstCapacity = req.UncompressedSize ? req.UncompressedSize : srcSize;
+                        if (SUCCEEDED(pRes->Map(req.Destination.Texture.SubresourceIndex, nullptr, &mapped)) && mapped) {
+                            size_t resSize = 0;
+                            if (auto* resImpl = dynamic_cast<Prism3D12ResourceImpl*>(pRes)) {
+                                resSize = resImpl->GetSize();
+                            } else {
+                                auto d = pRes->GetDesc();
+                                resSize = static_cast<size_t>(d.Width) * static_cast<size_t>(d.Height) * 4;
+                            }
+                            uint32_t requested = req.UncompressedSize ? req.UncompressedSize : srcSize;
+                            uint32_t clamped = static_cast<uint32_t>(std::min<size_t>(requested, resSize));
+                            if (clamped > 0) {
+                                pDst = mapped;
+                                dstCapacity = clamped;
+                            }
                         }
                     }
                 }
@@ -866,15 +887,17 @@ public:
 class PrismStorageFactoryImpl : public IDStorageFactory {
 private:
     std::atomic<uint32_t> m_refCount{ 1 };
+    bool m_isSingleton{ false };
     std::mutex m_mutex;
     uint32_t m_debugFlags{ DSTORAGE_DEBUG_NONE };
     uint32_t m_stagingBufferSize{ DSTORAGE_DEFAULT_STAGING_BUFFER_SIZE };
     std::map<std::wstring, std::vector<uint8_t>> m_virtualFiles;
-    std::unique_ptr<PrismStorageCustomDecompressionQueueImpl> m_customQueue;
+    ComPtr<PrismStorageCustomDecompressionQueueImpl> m_customQueue;
 
 public:
-    PrismStorageFactoryImpl() {
-        m_customQueue = std::make_unique<PrismStorageCustomDecompressionQueueImpl>();
+    explicit PrismStorageFactoryImpl(bool isSingleton = false)
+        : m_isSingleton(isSingleton) {
+        m_customQueue.Attach(new PrismStorageCustomDecompressionQueueImpl());
     }
 
     HRESULT QueryInterface(const IID& riid, void** ppv) override {
@@ -886,7 +909,7 @@ public:
             return S_OK;
         }
         if (std::memcmp(&riid, &IID_IDStorageCustomDecompressionQueue, sizeof(IID)) == 0) {
-            *ppv = static_cast<IDStorageCustomDecompressionQueue*>(m_customQueue.get());
+            *ppv = static_cast<IDStorageCustomDecompressionQueue*>(m_customQueue.Get());
             m_customQueue->AddRef();
             return S_OK;
         }
@@ -899,6 +922,16 @@ public:
     }
 
     uint32_t Release() override {
+        if (m_isSingleton) {
+            // Static global singleton must never execute `delete this`
+            uint32_t cur = m_refCount.load(std::memory_order_acquire);
+            while (cur > 1) {
+                if (m_refCount.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+                    return cur - 1;
+                }
+            }
+            return 1;
+        }
         uint32_t count = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (count == 0) delete this;
         return count;
@@ -906,7 +939,7 @@ public:
 
     int32_t CreateQueue(const DSTORAGE_QUEUE_DESC* desc, const IID& riid, void** ppv) override {
         if (!desc || !ppv) return E_POINTER;
-        auto* q = new PrismStorageQueueImpl(*desc, m_customQueue.get());
+        auto* q = new PrismStorageQueueImpl(*desc, m_customQueue.Get());
         HRESULT hr = q->QueryInterface(riid, ppv);
         q->Release();
         return hr;
@@ -955,11 +988,11 @@ public:
 
     uint32_t GetDebugFlags() const { return m_debugFlags; }
     uint32_t GetStagingBufferSize() const { return m_stagingBufferSize; }
-    PrismStorageCustomDecompressionQueueImpl* GetCustomQueue() { return m_customQueue.get(); }
+    PrismStorageCustomDecompressionQueueImpl* GetCustomQueue() { return m_customQueue.Get(); }
 };
 
 inline PrismStorageFactoryImpl* GetGlobalDStorageFactory() {
-    static PrismStorageFactoryImpl s_factory;
+    static PrismStorageFactoryImpl s_factory(true);
     return &s_factory;
 }
 

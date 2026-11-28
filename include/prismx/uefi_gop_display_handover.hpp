@@ -73,12 +73,22 @@ public:
 
     // Render bootscreen glyph/logo into UEFI linear framebuffer
     void RenderBootSplash(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bgrColor) {
-        uint32_t stride = m_uefiFb.ModeInfo.PixelsPerScanLine;
-        uint32_t* fb = reinterpret_cast<uint32_t*>(m_simulatedLfb.data());
+        const uint32_t stride = m_uefiFb.ModeInfo.PixelsPerScanLine;
+        const size_t maxPixels = m_simulatedLfb.size() / sizeof(uint32_t);
+        if (stride == 0 || maxPixels == 0) return;
 
-        for (uint32_t row = y; row < y + h && row < m_uefiFb.ModeInfo.VerticalResolution; ++row) {
-            for (uint32_t col = x; col < x + w && col < m_uefiFb.ModeInfo.HorizontalResolution; ++col) {
-                fb[row * stride + col] = bgrColor;
+        uint32_t* fb = reinterpret_cast<uint32_t*>(m_simulatedLfb.data());
+        const uint64_t endY = std::min<uint64_t>(static_cast<uint64_t>(y) + h, m_uefiFb.ModeInfo.VerticalResolution);
+        const uint64_t endX = std::min<uint64_t>(static_cast<uint64_t>(x) + w,
+                                                 std::min(m_uefiFb.ModeInfo.HorizontalResolution, stride));
+
+        for (uint64_t row = y; row < endY; ++row) {
+            const uint64_t rowBase = row * stride;
+            if (rowBase >= maxPixels) break;
+            for (uint64_t col = x; col < endX; ++col) {
+                const uint64_t idx = rowBase + col;
+                if (idx >= maxPixels) break;
+                fb[idx] = bgrColor;
             }
         }
     }
@@ -87,14 +97,34 @@ public:
     bool MigrateToWddm32(DisplayTimingController& displayController, std::vector<uint32_t>& outWddmBackbuffer) {
         if (m_simulatedLfb.empty()) return false;
 
-        outWddmBackbuffer.resize(m_uefiFb.ModeInfo.HorizontalResolution * m_uefiFb.ModeInfo.VerticalResolution);
+        const uint32_t width = m_uefiFb.ModeInfo.HorizontalResolution;
+        const uint32_t height = m_uefiFb.ModeInfo.VerticalResolution;
+        const uint32_t stride = m_uefiFb.ModeInfo.PixelsPerScanLine;
+        if (width == 0 || height == 0 || stride < width) return false;
+
+        const uint64_t totalOutPixels64 = static_cast<uint64_t>(width) * height;
+        const uint64_t requiredSrcPixels64 = static_cast<uint64_t>(height - 1) * stride + width;
+        const uint64_t maxSrcPixels = m_simulatedLfb.size() / sizeof(uint32_t);
+        if (requiredSrcPixels64 > maxSrcPixels || totalOutPixels64 > (SIZE_MAX / sizeof(uint32_t))) {
+            return false;
+        }
+
+        const size_t pixelCount = static_cast<size_t>(totalOutPixels64);
+        outWddmBackbuffer.resize(pixelCount);
 
         // Copy/Remap linear framebuffer pixels into WDDM 3.2 scanout buffer
         const uint32_t* src = reinterpret_cast<const uint32_t*>(m_simulatedLfb.data());
         uint32_t* dst = outWddmBackbuffer.data();
-        size_t pixelCount = outWddmBackbuffer.size();
 
-        std::memcpy(dst, src, pixelCount * sizeof(uint32_t));
+        if (stride == width) {
+            std::memcpy(dst, src, pixelCount * sizeof(uint32_t));
+        } else {
+            for (uint32_t row = 0; row < height; ++row) {
+                std::memcpy(dst + static_cast<size_t>(row) * width,
+                            src + static_cast<size_t>(row) * stride,
+                            static_cast<size_t>(width) * sizeof(uint32_t));
+            }
+        }
 
         // Configure MPO Plane 0 (SurShell Desktop) to take over scanout with zero black-screen interval
         PRISMX_MPO_PLANE_DESC plane0{};

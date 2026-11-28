@@ -6,7 +6,7 @@
 #define PRISMX_DLL_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
-PRISMX_DLL_EXPORT prismx::HRESULT DXCoreCreateAdapterFactory(
+PRISMX_DLL_EXPORT prismx::HRESULT PRISMX_STDCALL DXCoreCreateAdapterFactory(
     const prismx::GUID* riid,
     void** ppvFactory) {
     if (!riid) return prismx::E_INVALIDARG;

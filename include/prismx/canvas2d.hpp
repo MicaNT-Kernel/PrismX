@@ -251,6 +251,20 @@ inline CanvasColor BlendColors(const CanvasColor& src, const CanvasColor& dst, B
             oa_ = sa + da * (1.0f - sa);
             break;
 
+        case BlendMode::Overlay: {
+            auto overlayChan = [&](float sc, float dc) noexcept {
+                float blended = (2.0f * dc <= da)
+                    ? (2.0f * sc * dc)
+                    : (sa * da - 2.0f * (da - dc) * (sa - sc));
+                return blended + sc * (1.0f - da) + dc * (1.0f - sa);
+            };
+            or_ = overlayChan(sr, dr);
+            og_ = overlayChan(sg, dg);
+            ob_ = overlayChan(sb, db);
+            oa_ = sa + da * (1.0f - sa);
+            break;
+        }
+
         case BlendMode::Darken:
             or_ = std::min(sr * da, dr * sa) + sr * (1.0f - da) + dr * (1.0f - sa);
             og_ = std::min(sg * da, dg * sa) + sg * (1.0f - da) + dg * (1.0f - sa);
@@ -866,6 +880,7 @@ private:
 
     // Helper: Rasterize a single triangle with Barycentric Coordinates & Brush Sampling
     void RasterizeTriangle(const Point2D& v0, const Point2D& v1, const Point2D& v2, IPrismBrush* pBrush) {
+        if (!pBrush || m_surface.GetWidth() == 0 || m_surface.GetHeight() == 0) return;
         float minX = std::max(0.0f, std::floor(std::min({ v0.x, v1.x, v2.x })));
         float maxX = std::min(static_cast<float>(m_surface.GetWidth() - 1), std::ceil(std::max({ v0.x, v1.x, v2.x })));
         float minY = std::max(0.0f, std::floor(std::min({ v0.y, v1.y, v2.y })));
@@ -1053,6 +1068,7 @@ public:
     }
 
     void ClearRect(float x, float y, float w, float h) override {
+        if (m_surface.GetWidth() == 0 || m_surface.GetHeight() == 0 || w <= 0.0f || h <= 0.0f) return;
         Point2D p0 = m_state.transform.TransformPoint({ x, y });
         Point2D p1 = m_state.transform.TransformPoint({ x + w, y });
         Point2D p2 = m_state.transform.TransformPoint({ x + w, y + h });
@@ -1146,6 +1162,7 @@ public:
     }
 
     void Arc(float x, float y, float radius, float startAngle, float endAngle, bool counterclockwise = false) override {
+        if (radius < 0.0f) return;
         float span = endAngle - startAngle;
         if (!counterclockwise && span < 0.0f) span += 2.0f * std::numbers::pi_v<float>;
         else if (counterclockwise && span > 0.0f) span -= 2.0f * std::numbers::pi_v<float>;
@@ -1153,12 +1170,21 @@ public:
         int segments = std::max(16, static_cast<int>(std::abs(span) / (std::numbers::pi_v<float> / 16.0f)));
         float step = span / segments;
 
+        const auto& cmds = m_currentPath.GetCommands();
+        bool hasOpenSubpath = !cmds.empty() && cmds.back().type != PathCommandType::Close;
+
         for (int i = 0; i <= segments; ++i) {
             float theta = startAngle + i * step;
             Point2D pt{ x + radius * std::cos(theta), y + radius * std::sin(theta) };
             Point2D tPt = m_state.transform.TransformPoint(pt);
             if (i == 0) {
-                m_currentPath.MoveTo(tPt);
+                if (hasOpenSubpath) {
+                    if ((tPt - m_currentPath.GetCurrentPoint()).LengthSquared() > 1e-6f) {
+                        m_currentPath.LineTo(tPt);
+                    }
+                } else {
+                    m_currentPath.MoveTo(tPt);
+                }
             } else {
                 m_currentPath.LineTo(tPt);
             }
@@ -1166,6 +1192,7 @@ public:
     }
 
     void Ellipse(float x, float y, float rx, float ry, float rotation, float startAngle, float endAngle, bool counterclockwise = false) override {
+        if (rx < 0.0f || ry < 0.0f) return;
         float span = endAngle - startAngle;
         if (!counterclockwise && span < 0.0f) span += 2.0f * std::numbers::pi_v<float>;
         else if (counterclockwise && span > 0.0f) span -= 2.0f * std::numbers::pi_v<float>;
@@ -1175,6 +1202,9 @@ public:
         float cosR = std::cos(rotation);
         float sinR = std::sin(rotation);
 
+        const auto& cmds = m_currentPath.GetCommands();
+        bool hasOpenSubpath = !cmds.empty() && cmds.back().type != PathCommandType::Close;
+
         for (int i = 0; i <= segments; ++i) {
             float theta = startAngle + i * step;
             float ex = rx * std::cos(theta);
@@ -1182,7 +1212,13 @@ public:
             Point2D pt{ x + ex * cosR - ey * sinR, y + ex * sinR + ey * cosR };
             Point2D tPt = m_state.transform.TransformPoint(pt);
             if (i == 0) {
-                m_currentPath.MoveTo(tPt);
+                if (hasOpenSubpath) {
+                    if ((tPt - m_currentPath.GetCurrentPoint()).LengthSquared() > 1e-6f) {
+                        m_currentPath.LineTo(tPt);
+                    }
+                } else {
+                    m_currentPath.MoveTo(tPt);
+                }
             } else {
                 m_currentPath.LineTo(tPt);
             }
@@ -1198,7 +1234,12 @@ public:
     }
 
     void RoundRect(float x, float y, float w, float h, float r) override {
-        float rad = std::min({ r, w * 0.5f, h * 0.5f });
+        if (w <= 0.0f || h <= 0.0f) return;
+        float rad = std::clamp(r, 0.0f, std::min(w * 0.5f, h * 0.5f));
+        if (rad <= 1e-4f) {
+            Rect(x, y, w, h);
+            return;
+        }
         MoveTo(x + rad, y);
         LineTo(x + w - rad, y);
         Arc(x + w - rad, y + rad, rad, -std::numbers::pi_v<float> * 0.5f, 0.0f, false);
@@ -1263,7 +1304,9 @@ public:
     }
 
     void DrawImage(const PixelSurface* pSrc, float sx, float sy, float sw, float sh, float dx, float dy, float dw, float dh) override {
-        if (!pSrc || sw <= 0.0f || sh <= 0.0f || dw <= 0.0f || dh <= 0.0f) return;
+        if (!pSrc || pSrc->GetWidth() == 0 || pSrc->GetHeight() == 0 ||
+            m_surface.GetWidth() == 0 || m_surface.GetHeight() == 0 ||
+            sw <= 0.0f || sh <= 0.0f || dw <= 0.0f || dh <= 0.0f) return;
 
         Point2D p0 = m_state.transform.TransformPoint({ dx, dy });
         Point2D p1 = m_state.transform.TransformPoint({ dx + dw, dy });
@@ -1326,9 +1369,12 @@ public:
     }
 
     void PutImageData(const ImageData& data, uint32_t dx, uint32_t dy) override {
+        if (data.width == 0 || data.height == 0 || m_surface.GetWidth() == 0 || m_surface.GetHeight() == 0) return;
         for (uint32_t y = 0; y < data.height; ++y) {
             for (uint32_t x = 0; x < data.width; ++x) {
-                CanvasColor c = CanvasColor::FromRgba8(data.pixels[y * data.width + x]);
+                size_t idx = static_cast<size_t>(y) * data.width + x;
+                if (idx >= data.pixels.size()) return;
+                CanvasColor c = CanvasColor::FromRgba8(data.pixels[idx]);
                 m_surface.SetPixel(dx + x, dy + y, c);
             }
         }

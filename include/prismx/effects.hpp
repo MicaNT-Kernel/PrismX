@@ -467,6 +467,8 @@ public:
         m_inputEffects.resize(numInputs);
     }
 
+    virtual ~PrismEffectBase() = default;
+
     HRESULT QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IPrismEffect) {
@@ -784,7 +786,8 @@ protected:
         uint32_t h = spInput->GetHeight();
 
         // Step 1: Bright pass extraction
-        ComPtr<IPrismImage> spBright(new PrismImageImpl(w, h));
+        ComPtr<IPrismImage> spBright;
+        spBright.Attach(new PrismImageImpl(w, h));
         for (uint32_t y = 0; y < h; ++y) {
             for (uint32_t x = 0; x < w; ++x) {
                 PixelRGBA c = PixelRGBA::FromU32(spInput->GetPixel(x, y));
@@ -799,7 +802,8 @@ protected:
         }
 
         // Step 2: Gaussian blur on bright pass
-        ComPtr<IPrismEffect> spBlur(new PrismGaussianBlurEffect());
+        ComPtr<IPrismEffect> spBlur;
+        spBlur.Attach(new PrismGaussianBlurEffect());
         spBlur->SetInput(0, spBright.Get());
         spBlur->SetFloat(PROP_GAUSSIAN_STANDARD_DEVIATION, m_blurRadius);
 
@@ -889,7 +893,8 @@ protected:
         uint32_t h = spInput->GetHeight();
 
         // 1. Create alpha silhouette image
-        ComPtr<IPrismImage> spAlpha(new PrismImageImpl(w, h));
+        ComPtr<IPrismImage> spAlpha;
+        spAlpha.Attach(new PrismImageImpl(w, h));
         PixelRGBA sColor = PixelRGBA::FromU32(m_shadowColor);
 
         for (uint32_t y = 0; y < h; ++y) {
@@ -901,7 +906,8 @@ protected:
         }
 
         // 2. Blur the shadow silhouette
-        ComPtr<IPrismEffect> spBlur(new PrismGaussianBlurEffect());
+        ComPtr<IPrismEffect> spBlur;
+        spBlur.Attach(new PrismGaussianBlurEffect());
         spBlur->SetInput(0, spAlpha.Get());
         spBlur->SetFloat(PROP_GAUSSIAN_STANDARD_DEVIATION, m_blurRadius);
 

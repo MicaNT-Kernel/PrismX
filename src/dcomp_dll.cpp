@@ -12,7 +12,7 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT prismx::HRESULT DCompositionCreateDevice(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL DCompositionCreateDevice(
     prismx::IDXGIDevice* dxgiDevice,
     const prismx::IID& iid,
     void** dcompositionDevice)
@@ -20,7 +20,7 @@ PRISMX_DLLEXPORT prismx::HRESULT DCompositionCreateDevice(
     return prismx::system32::Export_DCompositionCreateDevice(dxgiDevice, iid, dcompositionDevice);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT DCompositionCreateDevice2(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL DCompositionCreateDevice2(
     prismx::IUnknown* renderingDevice,
     const prismx::IID& iid,
     void** dcompositionDevice)
@@ -28,7 +28,7 @@ PRISMX_DLLEXPORT prismx::HRESULT DCompositionCreateDevice2(
     return prismx::system32::Export_DCompositionCreateDevice2(renderingDevice, iid, dcompositionDevice);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT DCompositionCreateDevice3(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL DCompositionCreateDevice3(
     prismx::IUnknown* renderingDevice,
     const prismx::IID& iid,
     void** dcompositionDevice)
@@ -36,7 +36,7 @@ PRISMX_DLLEXPORT prismx::HRESULT DCompositionCreateDevice3(
     return prismx::system32::Export_DCompositionCreateDevice3(renderingDevice, iid, dcompositionDevice);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT DCompositionCreateSurfaceHandle(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL DCompositionCreateSurfaceHandle(
     uint32_t desiredAccess,
     void* securityAttributes,
     void** surfaceHandle)

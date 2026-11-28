@@ -6,7 +6,7 @@
 #define PRISMX_DLL_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
-PRISMX_DLL_EXPORT prismx::HRESULT DirectDrawCreateEx(
+PRISMX_DLL_EXPORT prismx::HRESULT PRISMX_STDCALL DirectDrawCreateEx(
     const prismx::IID* lpGuid,
     void** lplpDD,
     const prismx::IID* iid,
@@ -15,7 +15,7 @@ PRISMX_DLL_EXPORT prismx::HRESULT DirectDrawCreateEx(
     return prismx::system32::Export_DirectDrawCreateEx(lpGuid, lplpDD, *iid, pUnkOuter);
 }
 
-PRISMX_DLL_EXPORT prismx::HRESULT DirectDrawCreate(
+PRISMX_DLL_EXPORT prismx::HRESULT PRISMX_STDCALL DirectDrawCreate(
     const prismx::IID* lpGUID,
     prismx::D3D10DSoundDDrawMFCom::IDirectDraw7** lplpDD,
     prismx::IUnknown* pUnkOuter) {

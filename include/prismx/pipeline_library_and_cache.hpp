@@ -77,7 +77,7 @@ public:
         }
     }
 
-    ~Prism3D12PipelineLibraryImpl() override {
+    ~Prism3D12PipelineLibraryImpl() {
         for (auto& [name, pso] : m_pipelines) {
             if (pso) pso->Release();
         }

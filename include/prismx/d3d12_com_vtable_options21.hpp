@@ -252,6 +252,16 @@ inline constexpr IID OFFICIAL_IID_ID3D12ShaderCacheSession =
 
 inline constexpr IID OFFICIAL_CLSID_D3D12Debug =
     { 0xf2352aeb, 0xdd84, 0x49fe, { 0xb9, 0x7b, 0xa9, 0xdc, 0xfd, 0xfd, 0x1b, 0x4f } };
+inline constexpr IID CLSID_D3D12Debug = OFFICIAL_CLSID_D3D12Debug;
+inline constexpr IID OFFICIAL_IID_ID3D12Debug =
+    { 0x344488b7, 0x6846, 0x474b, { 0xb9, 0x89, 0xf0, 0x27, 0x44, 0x82, 0x45, 0xe0 } };
+inline constexpr IID IID_ID3D12Debug = OFFICIAL_IID_ID3D12Debug;
+inline constexpr IID OFFICIAL_IID_ID3D12Debug1 =
+    { 0xaffaa4ca, 0x63fe, 0x4d8e, { 0xb8, 0xad, 0x15, 0x90, 0x00, 0xaf, 0x43, 0x04 } };
+inline constexpr IID IID_ID3D12Debug1 = OFFICIAL_IID_ID3D12Debug1;
+inline constexpr IID OFFICIAL_IID_ID3D12Debug3 =
+    { 0x5cf4e58f, 0xf671, 0x4ff1, { 0xa5, 0x42, 0x36, 0x86, 0xe3, 0xd1, 0x53, 0xd1 } };
+inline constexpr IID IID_ID3D12Debug3 = OFFICIAL_IID_ID3D12Debug3;
 inline constexpr IID OFFICIAL_CLSID_D3D12SDKConfiguration =
     { 0x7cda6aca, 0xa03e, 0x49c8, { 0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce } };
 inline constexpr IID OFFICIAL_CLSID_D3D12DeviceFactory =
@@ -5082,10 +5092,11 @@ private:
     std::atomic<uint32_t> m_refCount{ 1 };
     int32_t*              m_pSharedFlag{ nullptr };
     int32_t               m_localFlag{ 0 };
+    ComPtr<IUnknown>      m_owner;
 
 public:
-    PrismD3D12AsyncCommandsFallbackImpl(int32_t* pShared = nullptr)
-        : m_pSharedFlag(pShared) {}
+    PrismD3D12AsyncCommandsFallbackImpl(int32_t* pShared = nullptr, IUnknown* pOwner = nullptr)
+        : m_pSharedFlag(pShared), m_owner(pOwner) {}
 
     HRESULT QueryInterface(const IID& riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -5398,7 +5409,9 @@ public:
             riid == Dxgi16::OFFICIAL_IID_IDXGIDevice ||
             riid == Dxgi16::OFFICIAL_IID_IDXGIDevice4) {
             auto* pDxgiDev = new Dxgi16::PrismDXGIDevice4Impl();
-            return pDxgiDev->QueryInterface(riid, ppv);
+            HRESULT hr = pDxgiDev->QueryInterface(riid, ppv);
+            pDxgiDev->Release();
+            return hr;
         }
         // Support DRED 1.0, 1.1, and 2.0 query interfaces
         if (riid == OFFICIAL_IID_ID3D12DeviceRemovedExtendedData ||
@@ -5412,7 +5425,8 @@ public:
         // Support Async Commands Fallback interface
         if (riid == OFFICIAL_IID_ID3D12AsyncCommandsFallback ||
             riid == IID_ID3D12AsyncCommandsFallback) {
-            auto* pFallback = new PrismD3D12AsyncCommandsFallbackImpl(&m_asyncCommandsFallbackEnabled);
+            auto* pFallback = new PrismD3D12AsyncCommandsFallbackImpl(
+                &m_asyncCommandsFallbackEnabled, static_cast<ID3D12DeviceCanonicalVTable*>(this));
             *ppv = pFallback;
             return S_OK;
         }
@@ -6967,7 +6981,9 @@ public:
     HRESULT CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC* pDesc, const IID& riid, void** ppvHeap) override {
         return m_innerDevice->CreateDescriptorHeap(pDesc, riid, ppvHeap);
     }
-    uint32_t GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override { return 32u; }
+    uint32_t GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override {
+        return static_cast<uint32_t>(sizeof(Prism3D12DescriptorHeapImpl::DescriptorEntry));
+    }
     HRESULT CreateRootSignature(uint32_t nodeMask, const void* pBlob, size_t len, const IID& riid, void** ppv) override {
         return m_innerDevice->CreateRootSignature(nodeMask, pBlob, len, riid, ppv);
     }
@@ -9078,6 +9094,72 @@ public:
     uint32_t GetSDKVersion() const noexcept { return m_sdkVersion; }
 };
 
+class ID3D12Debug : public IUnknown {
+public:
+    virtual void EnableDebugLayer() = 0;
+};
+
+class ID3D12Debug1 : public ID3D12Debug {
+public:
+    virtual void SetEnableGPUBasedValidation(int32_t Enable) = 0;
+    virtual void SetEnableSynchronizedCommandQueueValidation(int32_t Enable) = 0;
+};
+
+class ID3D12Debug3 : public ID3D12Debug1 {
+public:
+    virtual void SetGPUBasedValidationFlags(uint32_t Flags) = 0;
+};
+
+class PrismD3D12DebugImpl final : public ID3D12Debug3 {
+private:
+    std::atomic<uint32_t> m_refCount{ 1 };
+    std::atomic<bool>     m_debugLayerEnabled{ false };
+    std::atomic<bool>     m_gpuValidationEnabled{ false };
+    std::atomic<bool>     m_syncQueueValidationEnabled{ true };
+    std::atomic<uint32_t> m_gpuValidationFlags{ 0 };
+
+public:
+    HRESULT QueryInterface(const IID& riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown ||
+            riid == OFFICIAL_IID_ID3D12Debug ||
+            riid == OFFICIAL_IID_ID3D12Debug1 ||
+            riid == OFFICIAL_IID_ID3D12Debug3) {
+            *ppv = static_cast<ID3D12Debug3*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    uint32_t AddRef() override { return m_refCount.fetch_add(1, std::memory_order_relaxed) + 1; }
+    uint32_t Release() override {
+        uint32_t c = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) delete this;
+        return c;
+    }
+
+    void EnableDebugLayer() override {
+        m_debugLayerEnabled.store(true, std::memory_order_release);
+    }
+
+    void SetEnableGPUBasedValidation(int32_t Enable) override {
+        m_gpuValidationEnabled.store(Enable != 0, std::memory_order_release);
+    }
+
+    void SetEnableSynchronizedCommandQueueValidation(int32_t Enable) override {
+        m_syncQueueValidationEnabled.store(Enable != 0, std::memory_order_release);
+    }
+
+    void SetGPUBasedValidationFlags(uint32_t Flags) override {
+        m_gpuValidationFlags.store(Flags, std::memory_order_release);
+    }
+
+    bool IsDebugLayerEnabled() const noexcept { return m_debugLayerEnabled.load(std::memory_order_acquire); }
+    bool IsGPUBasedValidationEnabled() const noexcept { return m_gpuValidationEnabled.load(std::memory_order_acquire); }
+};
+
 class PrismD3D12DeviceFactoryImpl : public ID3D12DeviceFactory {
 private:
     std::atomic<uint32_t> m_refCount{ 1 };
@@ -9116,7 +9198,8 @@ public:
     HRESULT GetConfigurationInterface(const GUID& clsid, const IID& iid, void** ppv) override {
         if (!ppv) return E_POINTER;
         if (clsid == CLSID_D3D12AsyncCommandsFallback) {
-            auto* pFallback = new PrismD3D12AsyncCommandsFallbackImpl(&m_asyncFallbackEnabled);
+            auto* pFallback = new PrismD3D12AsyncCommandsFallbackImpl(
+                &m_asyncFallbackEnabled, static_cast<ID3D12DeviceFactory*>(this));
             HRESULT hr = pFallback->QueryInterface(iid, ppv);
             pFallback->Release();
             return hr;
@@ -9142,6 +9225,7 @@ public:
 
 inline HRESULT D3D12GetInterfaceAbi(const IID& rclsid, const IID& riid, void** ppvDebug) noexcept {
     if (!ppvDebug) return E_INVALIDARG;
+    *ppvDebug = nullptr;
     if (rclsid == OFFICIAL_CLSID_D3D12SDKConfiguration) {
         auto* pCfg = new PrismD3D12SDKConfigurationImpl();
         HRESULT hr = pCfg->QueryInterface(riid, ppvDebug);
@@ -9167,9 +9251,9 @@ inline HRESULT D3D12GetInterfaceAbi(const IID& rclsid, const IID& riid, void** p
         return hr;
     }
     if (rclsid == OFFICIAL_CLSID_D3D12Debug) {
-        auto* pDev = new PrismD3D12Device14CanonicalImpl();
-        HRESULT hr = pDev->QueryInterface(IID_IUnknown, ppvDebug);
-        pDev->Release();
+        auto* pDbg = new PrismD3D12DebugImpl();
+        HRESULT hr = pDbg->QueryInterface(riid, ppvDebug);
+        pDbg->Release();
         return hr;
     }
     return E_NOINTERFACE;

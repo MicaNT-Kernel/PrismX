@@ -12,7 +12,7 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT prismx::HRESULT D2D1CreateFactory(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D2D1CreateFactory(
     uint32_t factoryType,
     const prismx::IID& riid,
     const void* pFactoryOptions,
@@ -21,7 +21,7 @@ PRISMX_DLLEXPORT prismx::HRESULT D2D1CreateFactory(
     return prismx::system32::Export_D2D1CreateFactory(factoryType, riid, pFactoryOptions, ppIFactory);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D2D1CreateDevice(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D2D1CreateDevice(
     prismx::IDXGIDevice* dxgiDevice,
     const void* creationProperties,
     prismx::D2DWriteCompCom::ID2D1Device** d2dDevice)
@@ -29,7 +29,7 @@ PRISMX_DLLEXPORT prismx::HRESULT D2D1CreateDevice(
     return prismx::system32::Export_D2D1CreateDevice(dxgiDevice, creationProperties, d2dDevice);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D2D1CreateDeviceContext(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D2D1CreateDeviceContext(
     prismx::IDXGISurface* dxgiSurface,
     const void* creationProperties,
     prismx::D2DWriteCompCom::ID2D1DeviceContext** d2dDeviceContext)
@@ -37,7 +37,7 @@ PRISMX_DLLEXPORT prismx::HRESULT D2D1CreateDeviceContext(
     return prismx::system32::Export_D2D1CreateDeviceContext(dxgiSurface, creationProperties, d2dDeviceContext);
 }
 
-PRISMX_DLLEXPORT void D2D1MakeRotateMatrix(
+PRISMX_DLLEXPORT void PRISMX_STDCALL D2D1MakeRotateMatrix(
     float angle,
     prismx::D2DWriteCompCom::D2D1_POINT_2F center,
     prismx::D2DWriteCompCom::D2D1_MATRIX_3X2_F* matrix)
@@ -45,13 +45,13 @@ PRISMX_DLLEXPORT void D2D1MakeRotateMatrix(
     prismx::system32::Export_D2D1MakeRotateMatrix(angle, center, matrix);
 }
 
-PRISMX_DLLEXPORT int32_t D2D1IsMatrixInvertible(
+PRISMX_DLLEXPORT int32_t PRISMX_STDCALL D2D1IsMatrixInvertible(
     const prismx::D2DWriteCompCom::D2D1_MATRIX_3X2_F* matrix)
 {
     return prismx::system32::Export_D2D1IsMatrixInvertible(matrix);
 }
 
-PRISMX_DLLEXPORT int32_t D2D1InvertMatrix(
+PRISMX_DLLEXPORT int32_t PRISMX_STDCALL D2D1InvertMatrix(
     prismx::D2DWriteCompCom::D2D1_MATRIX_3X2_F* matrix)
 {
     return prismx::system32::Export_D2D1InvertMatrix(matrix);

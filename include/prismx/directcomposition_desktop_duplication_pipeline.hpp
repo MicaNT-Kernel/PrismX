@@ -9,9 +9,11 @@
 
 #pragma once
 
+#include "types.hpp"
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <atomic>
 #include <vector>
 #include <string>
 #include <memory>
@@ -152,13 +154,61 @@ struct CapturedDesktopFrame {
 };
 
 // ----------------------------------------------------------------------------
+// Real COM-Backed Desktop Duplication Resource (IDXGIResource parity)
+// ----------------------------------------------------------------------------
+
+class DesktopDuplicationResource final : public prismx::IUnknown {
+private:
+    std::atomic<uint32_t> m_refCount{ 1 };
+    uint64_t m_frameIndex{ 0 };
+    uint32_t m_width{ 0 };
+    uint32_t m_height{ 0 };
+    DXGI_FORMAT m_format{ DXGI_FORMAT::B8G8R8A8_UNORM };
+    uint64_t m_gpuVramAddress{ 0 };
+
+public:
+    DesktopDuplicationResource(uint64_t frameIndex, uint32_t width, uint32_t height,
+                               DXGI_FORMAT format, uint64_t gpuVramAddress) noexcept
+        : m_frameIndex(frameIndex),
+          m_width(width),
+          m_height(height),
+          m_format(format),
+          m_gpuVramAddress(gpuVramAddress) {}
+
+    prismx::HRESULT QueryInterface(const prismx::IID& riid, void** ppvObject) override {
+        if (!ppvObject) return prismx::E_POINTER;
+        if (riid == prismx::IID_IUnknown) {
+            *ppvObject = static_cast<prismx::IUnknown*>(this);
+            AddRef();
+            return prismx::S_OK;
+        }
+        *ppvObject = nullptr;
+        return prismx::E_NOINTERFACE;
+    }
+
+    uint32_t AddRef() override {
+        return m_refCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    uint32_t Release() override {
+        uint32_t c = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) delete this;
+        return c;
+    }
+
+    [[nodiscard]] uint64_t GetFrameIndex() const noexcept { return m_frameIndex; }
+    [[nodiscard]] uint32_t GetWidth() const noexcept { return m_width; }
+    [[nodiscard]] uint32_t GetHeight() const noexcept { return m_height; }
+    [[nodiscard]] DXGI_FORMAT GetFormat() const noexcept { return m_format; }
+    [[nodiscard]] uint64_t GetGpuVramAddress() const noexcept { return m_gpuVramAddress; }
+};
+
+// ----------------------------------------------------------------------------
 // COM Interface: IDXGIOutputDuplication
 // ----------------------------------------------------------------------------
 
 class IDXGIOutputDuplication {
 public:
-    virtual ~IDXGIOutputDuplication() = default;
-
     virtual int32_t QueryInterface(const void* riid, void** ppvObject) = 0;
     virtual uint32_t AddRef() = 0;
     virtual uint32_t Release() = 0;
@@ -180,6 +230,9 @@ public:
     virtual int32_t MapDesktopSurface(DXGI_MAPPED_RECT* pLockedRect) = 0;
     virtual int32_t UnMapDesktopSurface() = 0;
     virtual int32_t ReleaseFrame() = 0;
+
+protected:
+    ~IDXGIOutputDuplication() = default;
 };
 
 // ----------------------------------------------------------------------------
@@ -188,12 +241,13 @@ public:
 
 class OutputDuplicationSession final : public IDXGIOutputDuplication {
 private:
-    uint32_t m_refCount{1};
+    std::atomic<uint32_t> m_refCount{1};
     DXGI_OUTDUPL_DESC m_desc{};
     bool m_frameAcquired{false};
     bool m_surfaceMapped{false};
 
     CapturedDesktopFrame m_currentFrame{};
+    prismx::ComPtr<DesktopDuplicationResource> m_acquiredResource;
     std::vector<CapturedDesktopFrame> m_pendingQueue;
     std::vector<uint8_t> m_mappedStagingMemory;
 
@@ -204,7 +258,7 @@ public:
         m_mappedStagingMemory.resize(static_cast<size_t>(desc.ModeDesc.Width) * desc.ModeDesc.Height * 4, 0);
     }
 
-    ~OutputDuplicationSession() override = default;
+    ~OutputDuplicationSession() = default;
 
     int32_t QueryInterface(const void*, void** ppvObject) override {
         if (!ppvObject) return E_INVALIDARG;
@@ -214,15 +268,16 @@ public:
     }
 
     uint32_t AddRef() override {
-        return ++m_refCount;
+        return m_refCount.fetch_add(1, std::memory_order_relaxed) + 1;
     }
 
     uint32_t Release() override {
-        if (--m_refCount == 0) {
+        uint32_t c = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) {
             delete this;
             return 0;
         }
-        return m_refCount;
+        return c;
     }
 
     void GetDesc(DXGI_OUTDUPL_DESC* pDesc) override {
@@ -245,6 +300,7 @@ public:
         if (!pFrameInfo || !ppDesktopResource) {
             return E_INVALIDARG;
         }
+        *ppDesktopResource = nullptr;
 
         if (m_pendingQueue.empty()) {
             if (TimeoutInMilliseconds == 0) {
@@ -269,7 +325,15 @@ public:
         pFrameInfo->TotalMetadataBufferSize = dirtyBytes + moveBytes;
         pFrameInfo->BufferSizeNeeded = pFrameInfo->TotalMetadataBufferSize;
 
-        *ppDesktopResource = reinterpret_cast<void*>(m_currentFrame.gpuVramAddress);
+        // Allocate real ComPtr-backed desktop resource object instead of fabricated integer address
+        m_acquiredResource.Attach(new DesktopDuplicationResource(
+            m_currentFrame.frameIndex,
+            m_currentFrame.width,
+            m_currentFrame.height,
+            m_currentFrame.format,
+            m_currentFrame.gpuVramAddress));
+        m_acquiredResource->AddRef();
+        *ppDesktopResource = m_acquiredResource.Get();
         m_frameAcquired = true;
         return S_OK;
     }
@@ -360,6 +424,7 @@ public:
         if (m_surfaceMapped) {
             UnMapDesktopSurface();
         }
+        m_acquiredResource.Reset();
         m_frameAcquired = false;
         return S_OK;
     }
@@ -385,7 +450,7 @@ class DirectCompositionDesktopDuplicationEngine {
 private:
     uint32_t m_outputIndex{0};
     DXGI_OUTDUPL_DESC m_outputDesc{};
-    std::vector<std::shared_ptr<OutputDuplicationSession>> m_sessions;
+    std::vector<prismx::ComPtr<OutputDuplicationSession>> m_sessions;
     DuplicationPipelineMetrics m_metrics{};
     uint64_t m_currentFrameSequence{0};
 
@@ -407,8 +472,9 @@ public:
         m_outputDesc.DesktopImageInSystemMemory = false; // Zero-copy GPU VRAM resident
     }
 
-    std::shared_ptr<OutputDuplicationSession> CreateDuplicationSession() {
-        auto session = std::make_shared<OutputDuplicationSession>(m_outputDesc);
+    prismx::ComPtr<OutputDuplicationSession> CreateDuplicationSession() {
+        prismx::ComPtr<OutputDuplicationSession> session;
+        session.Attach(new OutputDuplicationSession(m_outputDesc));
         m_sessions.push_back(session);
         if (m_sessions.size() > m_metrics.maxConcurrentClients) {
             m_metrics.maxConcurrentClients = static_cast<uint32_t>(m_sessions.size());
@@ -518,6 +584,15 @@ inline bool VerifyPrismXMilestone156DirectCompositionDesktopDuplicationPipeline(
     if (hr != S_OK) return false;
     if (!session1->IsFrameAcquired()) return false;
     if (pGpuResource == nullptr) return false;
+    {
+        auto* resObj = static_cast<DesktopDuplicationResource*>(pGpuResource);
+        if (resObj->GetWidth() != 3840 || resObj->GetHeight() != 2160) {
+            resObj->Release();
+            return false;
+        }
+        resObj->Release();
+        pGpuResource = nullptr;
+    }
     if (frameInfo.PointerPosition.Position.x != 250 || frameInfo.PointerPosition.Position.y != 350) return false;
     if (!frameInfo.PointerPosition.Visible) return false;
 
@@ -588,10 +663,12 @@ inline bool VerifyPrismXMilestone156DirectCompositionDesktopDuplicationPipeline(
     // Both sessions receive frames
     hr = session1->AcquireNextFrame(100, &frameInfo, &pGpuResource);
     if (hr != S_OK) return false;
+    if (pGpuResource) static_cast<DesktopDuplicationResource*>(pGpuResource)->Release();
     session1->ReleaseFrame();
 
     hr = session2->AcquireNextFrame(100, &frameInfo, &pGpuResource);
     if (hr != S_OK) return false;
+    if (pGpuResource) static_cast<DesktopDuplicationResource*>(pGpuResource)->Release();
     session2->ReleaseFrame();
 
     const auto& metrics = engine.GetMetrics();

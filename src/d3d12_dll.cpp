@@ -12,7 +12,7 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT prismx::HRESULT D3D12CreateDevice(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3D12CreateDevice(
     prismx::IUnknown* pAdapter,
     uint32_t MinimumFeatureLevel,
     const prismx::IID& riid,
@@ -21,7 +21,7 @@ PRISMX_DLLEXPORT prismx::HRESULT D3D12CreateDevice(
     return prismx::system32::Export_D3D12CreateDevice(pAdapter, MinimumFeatureLevel, riid, ppDevice);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D3D12GetInterface(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3D12GetInterface(
     const prismx::IID& rclsid,
     const prismx::IID& riid,
     void** ppvDebug)
@@ -29,14 +29,14 @@ PRISMX_DLLEXPORT prismx::HRESULT D3D12GetInterface(
     return prismx::system32::Export_D3D12GetInterface(rclsid, riid, ppvDebug);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D3D12GetDebugInterface(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3D12GetDebugInterface(
     const prismx::IID& riid,
     void** ppvDebug)
 {
     return prismx::system32::Export_D3D12GetDebugInterface(riid, ppvDebug);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D3D12SerializeRootSignature(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3D12SerializeRootSignature(
     const void* pRootSignature,
     uint32_t Version,
     void** ppBlob,
@@ -45,7 +45,7 @@ PRISMX_DLLEXPORT prismx::HRESULT D3D12SerializeRootSignature(
     return prismx::system32::Export_D3D12SerializeRootSignature(pRootSignature, Version, ppBlob, ppErrorBlob);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT D3D12SerializeVersionedRootSignature(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL D3D12SerializeVersionedRootSignature(
     const void* pRootSignature,
     void** ppBlob,
     void** ppErrorBlob)

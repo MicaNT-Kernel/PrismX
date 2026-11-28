@@ -12,21 +12,21 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT prismx::HRESULT CreateDXGIFactory(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL CreateDXGIFactory(
     const prismx::IID& riid,
     void** ppFactory)
 {
     return prismx::system32::Export_CreateDXGIFactory(riid, ppFactory);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT CreateDXGIFactory1(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL CreateDXGIFactory1(
     const prismx::IID& riid,
     void** ppFactory)
 {
     return prismx::system32::Export_CreateDXGIFactory1(riid, ppFactory);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT CreateDXGIFactory2(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL CreateDXGIFactory2(
     uint32_t Flags,
     const prismx::IID& riid,
     void** ppFactory)
@@ -34,7 +34,7 @@ PRISMX_DLLEXPORT prismx::HRESULT CreateDXGIFactory2(
     return prismx::system32::Export_CreateDXGIFactory2(Flags, riid, ppFactory);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT DXGIGetDebugInterface1(
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL DXGIGetDebugInterface1(
     uint32_t Flags,
     const prismx::IID& riid,
     void** pDebug)
@@ -42,7 +42,7 @@ PRISMX_DLLEXPORT prismx::HRESULT DXGIGetDebugInterface1(
     return prismx::system32::Export_DXGIGetDebugInterface1(Flags, riid, pDebug);
 }
 
-PRISMX_DLLEXPORT prismx::HRESULT DXGIDeclareAdapterRemovalSupport()
+PRISMX_DLLEXPORT prismx::HRESULT PRISMX_STDCALL DXGIDeclareAdapterRemovalSupport()
 {
     return prismx::system32::Export_DXGIDeclareAdapterRemovalSupport();
 }

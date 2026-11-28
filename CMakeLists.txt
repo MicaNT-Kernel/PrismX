@@ -36,6 +36,11 @@ if (MSVC)
     add_compile_options(/W4 /permissive- /O2 /utf-8)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic -O2)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Standard 3-slot Windows COM IUnknown omits a virtual destructor by ABI contract;
+        # concrete COM implementations self-delete inside Release().
+        add_compile_options(-Wno-delete-non-abstract-non-virtual-dtor)
+    endif()
 endif()
 
 # Standalone Test Suite

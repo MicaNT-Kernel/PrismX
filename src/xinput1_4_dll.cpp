@@ -12,14 +12,14 @@
 
 extern "C" {
 
-PRISMX_DLLEXPORT uint32_t XInputGetState(
+PRISMX_DLLEXPORT uint32_t PRISMX_STDCALL XInputGetState(
     uint32_t dwUserIndex,
     void* pState)
 {
     return prismx::system32::Export_XInputGetState(dwUserIndex, pState);
 }
 
-PRISMX_DLLEXPORT uint32_t XInputSetState(
+PRISMX_DLLEXPORT uint32_t PRISMX_STDCALL XInputSetState(
     uint32_t dwUserIndex,
     void* pVibration)
 {
