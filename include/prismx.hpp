@@ -115,3 +115,4 @@
 #include "prismx/directcomposition_elastic_soft_body_pipeline.hpp"
 #include "prismx/directcomposition_cloth_dynamics_pipeline.hpp"
 #include "prismx/directcomposition_rigid_body_pipeline.hpp"
+#include "prismx/prismx_rt.hpp"

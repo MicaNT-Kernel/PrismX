@@ -17703,6 +17703,458 @@ int Test_Audit_Hardening_Regressions() {
     return 0;
 }
 
+int Test_PrismX_Freestanding_RT() {
+    PRISMX_TEST("Test_PrismX_Freestanding_RT")
+        namespace rt = prismx::rt;
+
+        // 1. Freestanding IEEE-754 Math Accuracy vs <cmath>
+        {
+            const float sqrtInputs[] = { 0.0f, 0.25f, 1.0f, 2.0f, 9.0f, 123.456f, 1e-6f, 1e6f };
+            for (float v : sqrtInputs) {
+                const float got = rt::math::sqrtf(v);
+                const float ref = std::sqrt(v);
+                PRISMX_ASSERT(std::abs(got - ref) <= 1e-5f * (1.0f + ref));
+            }
+            const float trigInputs[] = { -10.0f, -3.14159265f, -1.5707963f, -0.5f, 0.0f, 0.78539816f, 1.5707963f, 2.5f, 12.345f };
+            for (float a : trigInputs) {
+                PRISMX_ASSERT(std::abs(rt::math::sinf(a) - std::sin(a)) < 1e-5f);
+                PRISMX_ASSERT(std::abs(rt::math::cosf(a) - std::cos(a)) < 1e-5f);
+            }
+            PRISMX_ASSERT(std::abs(rt::math::tanf(0.78539816f) - 1.0f) < 1e-5f);
+            PRISMX_ASSERT(std::abs(rt::math::powf(2.0f, 10.0f) - 1024.0f) < 1e-2f);
+            PRISMX_ASSERT(std::abs(rt::math::powf(0.5f, 32.0f) - std::pow(0.5f, 32.0f)) < 1e-10f);
+            PRISMX_ASSERT(std::abs(rt::math::powf(0.75f, 16.0f) - std::pow(0.75f, 16.0f)) < 1e-5f);
+        }
+
+        // 2. Porter-Duff SrcOver Alpha Blending Exactness (Straight & Premultiplied)
+        {
+            // Straight over opaque dst: 50% (128/255) red over solid blue
+            const uint32_t opaqueBlue = rt::packRGBA(0, 0, 255, 255);
+            const uint32_t halfRed    = rt::packRGBA(255, 0, 0, 128);
+            const uint32_t blended    = rt::blendSrcOverStraight(opaqueBlue, halfRed);
+            PRISMX_ASSERT(rt::unpackR(blended) == 128);
+            PRISMX_ASSERT(rt::unpackG(blended) == 0);
+            PRISMX_ASSERT(rt::unpackB(blended) == 127);
+            PRISMX_ASSERT(rt::unpackA(blended) == 255);
+
+            // Alpha 0 is identity; alpha 255 replaces destination
+            PRISMX_ASSERT(rt::blendSrcOverStraight(opaqueBlue, rt::packRGBA(255, 128, 64, 0)) == opaqueBlue);
+            const uint32_t solidGreen = rt::packRGBA(0, 255, 0, 255);
+            PRISMX_ASSERT(rt::blendSrcOverStraight(opaqueBlue, solidGreen) == solidGreen);
+
+            // Straight over translucent dst: Exact Porter-Duff (sa=128, da=128 -> outA=192, outR=167)
+            const uint32_t dstSemi = rt::packRGBA(100, 50, 200, 128);
+            const uint32_t srcSemi = rt::packRGBA(200, 150, 50, 128);
+            const uint32_t resSemi = rt::blendSrcOverStraight(dstSemi, srcSemi);
+            PRISMX_ASSERT(rt::unpackA(resSemi) == 192);
+            PRISMX_ASSERT(rt::unpackR(resSemi) == 167);
+            PRISMX_ASSERT(rt::unpackG(resSemi) == 117);
+            PRISMX_ASSERT(rt::unpackB(resSemi) == 100);
+
+            // Premultiplied SrcOver exact check: C_out = C_s + C_d * (1 - A_s)
+            const uint32_t dstPremul = rt::premultiplyBGRA(dstSemi);
+            const uint32_t srcPremul = rt::premultiplyBGRA(srcSemi);
+            const uint32_t resPremul = rt::blendSrcOverPremul(dstPremul, srcPremul);
+            PRISMX_ASSERT(rt::unpackA(resPremul) == 192);
+            const uint32_t resUnpremul = rt::unpremultiplyBGRA(resPremul);
+            PRISMX_ASSERT(std::abs(int(rt::unpackR(resUnpremul)) - int(rt::unpackR(resSemi))) <= 1);
+            PRISMX_ASSERT(std::abs(int(rt::unpackG(resUnpremul)) - int(rt::unpackG(resSemi))) <= 1);
+            PRISMX_ASSERT(std::abs(int(rt::unpackB(resUnpremul)) - int(rt::unpackB(resSemi))) <= 1);
+
+            // Blit with clip rect, negative offset, and 50% opacity
+            std::vector<uint32_t> dstBuf(16 * 16, rt::packRGBA(0, 0, 0, 255));
+            std::vector<uint32_t> srcBuf(8 * 8, rt::packRGBA(200, 100, 50, 255));
+            rt::Surface32 dstSurf{ dstBuf.data(), 16, 16, 16 };
+            rt::Surface32 srcSurf{ srcBuf.data(), 8, 8, 8 };
+            const rt::RectI clip{ 2, 2, 4, 4 };
+            rt::blitSurfaceAlpha(dstSurf, -2, -2, srcSurf, nullptr, &clip, 128, rt::AlphaMode::Straight);
+            // Inside clip & overlap [2..5, 2..5]: 50% of (200, 100, 50) over black -> (100, 50, 25)
+            const uint32_t blittedPx = dstSurf.getPixel(3, 3);
+            PRISMX_ASSERT(rt::unpackR(blittedPx) == 100);
+            PRISMX_ASSERT(rt::unpackG(blittedPx) == 50);
+            PRISMX_ASSERT(rt::unpackB(blittedPx) == 25);
+            // Outside clip must stay pure black
+            PRISMX_ASSERT(dstSurf.getPixel(1, 1) == rt::packRGBA(0, 0, 0, 255));
+            PRISMX_ASSERT(dstSurf.getPixel(6, 6) == rt::packRGBA(0, 0, 0, 255));
+        }
+
+        // 3. Rounded-Rect Symmetry, Border Pixels, & Out-Of-Bounds Sentinel Safety
+        {
+            constexpr uint32_t kW = 48;
+            constexpr uint32_t kH = 48;
+            constexpr uint32_t kPitch = 56; // 8-pixel stride padding per row
+            constexpr size_t kGuardWords = 128;
+            constexpr uint32_t kSentinel = 0xDEADBEEFu;
+
+            std::vector<uint32_t> padded(kGuardWords * 2 + size_t(kH) * kPitch, kSentinel);
+            rt::Surface32 surf{ padded.data() + kGuardWords, kW, kH, kPitch };
+
+            const uint32_t bgCol     = rt::packRGBA(16, 20, 28, 255);
+            const uint32_t fillCol   = rt::packRGBA(40, 120, 220, 255);
+            const uint32_t borderCol = rt::packRGBA(240, 245, 255, 255);
+            surf.clear(bgCol);
+
+            // Centered rounded rect [8, 8, 32, 32] -> mirrored pixel pairs (x, 47-x) and (y, 47-y)
+            rt::drawRoundedRect(surf, 8, 8, 32, 32, 8.0f, fillCol, borderCol, 2.0f);
+
+            // Exact 4-way mirror symmetry across the entire surface
+            for (uint32_t y = 0; y < kH; ++y) {
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const uint32_t pTL = surf.getPixel(int32_t(x), int32_t(y));
+                    const uint32_t pTR = surf.getPixel(int32_t(kW - 1 - x), int32_t(y));
+                    const uint32_t pBL = surf.getPixel(int32_t(x), int32_t(kH - 1 - y));
+                    const uint32_t pBR = surf.getPixel(int32_t(kW - 1 - x), int32_t(kH - 1 - y));
+                    PRISMX_ASSERT(pTL == pTR && pTL == pBL && pTL == pBR);
+                }
+            }
+
+            // Outer corner (8, 8) is carved out by radius 8 -> stays background
+            PRISMX_ASSERT(surf.getPixel(8, 8) == bgCol);
+            // Center pixel (24, 24) is pure interior fill
+            PRISMX_ASSERT(surf.getPixel(24, 24) == fillCol);
+            // Border midpoints on all 4 edges have exact border color
+            PRISMX_ASSERT(surf.getPixel(24, 8)  == borderCol);
+            PRISMX_ASSERT(surf.getPixel(24, 39) == borderCol);
+            PRISMX_ASSERT(surf.getPixel(8, 24)  == borderCol);
+            PRISMX_ASSERT(surf.getPixel(39, 24) == borderCol);
+
+            // Stress out-of-bounds, negative coords, extreme int32 coords, and restrictive clip
+            rt::drawRoundedRect(surf, -20, -20, 40, 40, 10.0f, fillCol, borderCol, 3.0f);
+            rt::drawRoundedRect(surf, 30, 30, 50, 50, 12.0f, fillCol, borderCol, 3.0f);
+            rt::drawRoundedRect(surf, 2147483640, 2147483640, 100, 100, 5.0f, fillCol, borderCol, 2.0f);
+            rt::fillRectAlpha(surf, -100, -100, 300, 300, rt::packRGBA(255, 255, 255, 32));
+            rt::blendPixel(surf, -1, 0, borderCol);
+            rt::blendPixel(surf, int32_t(kW), 0, borderCol);
+            rt::blendPixel(surf, 0, int32_t(kH), borderCol);
+
+            // Verify zero sentinel corruption before buffer, after buffer, and in stride padding
+            for (size_t i = 0; i < kGuardWords; ++i) {
+                PRISMX_ASSERT(padded[i] == kSentinel);
+                PRISMX_ASSERT(padded[kGuardWords + size_t(kH) * kPitch + i] == kSentinel);
+            }
+            for (uint32_t y = 0; y < kH; ++y) {
+                const uint32_t* row = surf.rowPtr(y);
+                for (uint32_t x = kW; x < kPitch; ++x) {
+                    PRISMX_ASSERT(row[x] == kSentinel);
+                }
+            }
+        }
+
+        // 4. Mica Backdrop Blur: Energy Conservation, Scratch vs In-Place Parity, & Tinting
+        {
+            constexpr uint32_t kW = 48;
+            constexpr uint32_t kH = 48;
+            std::vector<uint32_t> imgScratch(kW * kH, rt::packRGBA(20, 40, 60, 255));
+            rt::Surface32 surfScratch{ imgScratch.data(), kW, kH, kW };
+
+            // Uniform color invariance under multi-pass blur with zero tint
+            std::vector<uint32_t> scratchLine(64, 0u);
+            rt::MicaBackdropParams pureBlur{};
+            pureBlur.blurRadius = 3;
+            pureBlur.blurPasses = 2;
+            pureBlur.tintBGRA   = 0u;
+            rt::applyMicaBackdropBlur(surfScratch, surfScratch.bounds(), pureBlur, scratchLine.data(), scratchLine.size());
+            for (uint32_t px : imgScratch) {
+                PRISMX_ASSERT(px == rt::packRGBA(20, 40, 60, 255));
+            }
+
+            // Localized bright block centered away from borders -> blur spreads energy while conserving mean
+            surfScratch.clear(rt::packRGBA(0, 0, 0, 255));
+            surfScratch.fillRect(16, 16, 16, 16, rt::packRGBA(200, 120, 80, 255));
+            std::vector<uint32_t> imgInPlace = imgScratch;
+            rt::Surface32 surfInPlace{ imgInPlace.data(), kW, kH, kW };
+
+            auto sumEnergy = [](const std::vector<uint32_t>& buf, uint64_t& rSum, uint64_t& gSum, uint64_t& bSum) {
+                rSum = gSum = bSum = 0;
+                for (uint32_t px : buf) {
+                    rSum += rt::unpackR(px);
+                    gSum += rt::unpackG(px);
+                    bSum += rt::unpackB(px);
+                }
+            };
+            uint64_t rBefore = 0, gBefore = 0, bBefore = 0;
+            sumEnergy(imgScratch, rBefore, gBefore, bBefore);
+
+            rt::applyMicaBackdropBlur(surfScratch, surfScratch.bounds(), pureBlur, scratchLine.data(), scratchLine.size());
+            rt::applyMicaBackdropBlur(surfInPlace, surfInPlace.bounds(), pureBlur, nullptr, 0);
+
+            // Scratch-line mode and zero-scratch in-place ring mode must be bit-for-bit identical
+            PRISMX_ASSERT(imgScratch == imgInPlace);
+
+            // Verify actual smoothing occurred (adjacent pixels outside original block became non-zero)
+            PRISMX_ASSERT(rt::unpackR(surfScratch.getPixel(14, 24)) > 0);
+            PRISMX_ASSERT(rt::unpackR(surfScratch.getPixel(33, 24)) > 0);
+            PRISMX_ASSERT(rt::unpackR(surfScratch.getPixel(16, 16)) < 200);
+
+            // Verify energy conservation (< 1% deviation from integer rounding)
+            uint64_t rAfter = 0, gAfter = 0, bAfter = 0;
+            sumEnergy(imgScratch, rAfter, gAfter, bAfter);
+            PRISMX_ASSERT(std::abs(int64_t(rAfter) - int64_t(rBefore)) <= int64_t(rBefore / 100 + 256));
+            PRISMX_ASSERT(std::abs(int64_t(gAfter) - int64_t(gBefore)) <= int64_t(gBefore / 100 + 256));
+            PRISMX_ASSERT(std::abs(int64_t(bAfter) - int64_t(bBefore)) <= int64_t(bBefore / 100 + 256));
+
+            // Mica tint pass verification: 50% blue-grey acrylic tint over uniform white backdrop
+            surfScratch.clear(rt::packRGBA(255, 255, 255, 255));
+            rt::MicaBackdropParams micaTint{};
+            micaTint.blurRadius        = 2;
+            micaTint.blurPasses        = 1;
+            micaTint.tintBGRA          = rt::packRGBA(31, 63, 127, 128);
+            micaTint.luminosityOpacity = 0;
+            rt::applyMicaBackdropBlur(surfScratch, surfScratch.bounds(), micaTint, scratchLine.data(), scratchLine.size());
+            const uint32_t tintedPx = surfScratch.getPixel(24, 24);
+            // Expected: div255(tint*128 + 255*127) -> R=143, G=159, B=191
+            PRISMX_ASSERT(std::abs(int(rt::unpackR(tintedPx)) - 143) <= 1);
+            PRISMX_ASSERT(std::abs(int(rt::unpackG(tintedPx)) - 159) <= 1);
+            PRISMX_ASSERT(std::abs(int(rt::unpackB(tintedPx)) - 191) <= 1);
+        }
+
+        // 5. 3D Rasterizer: Depth-Buffer Occlusion (Both Draw Orders)
+        {
+            constexpr uint32_t kW = 64;
+            constexpr uint32_t kH = 64;
+            std::vector<uint32_t> colorBuf(kW * kH, 0u);
+            std::vector<float> depthBuf(kW * kH, 1.0f);
+            rt::Surface32 target{ colorBuf.data(), kW, kH, kW };
+
+            const rt::Vertex3D farQuad[4] = {
+                { { -2.0f,  2.0f, 6.0f }, { 0, 0, -1 }, { 0, 0 }, { 0.0f, 1.0f, 0.0f } },
+                { {  2.0f,  2.0f, 6.0f }, { 0, 0, -1 }, { 1, 0 }, { 0.0f, 1.0f, 0.0f } },
+                { {  2.0f, -2.0f, 6.0f }, { 0, 0, -1 }, { 1, 1 }, { 0.0f, 1.0f, 0.0f } },
+                { { -2.0f, -2.0f, 6.0f }, { 0, 0, -1 }, { 0, 1 }, { 0.0f, 1.0f, 0.0f } }
+            };
+            const rt::Vertex3D nearQuad[4] = {
+                { { -0.5f,  0.5f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1.0f, 0.0f, 0.0f } },
+                { {  0.5f,  0.5f, 3.0f }, { 0, 0, -1 }, { 1, 0 }, { 1.0f, 0.0f, 0.0f } },
+                { {  0.5f, -0.5f, 3.0f }, { 0, 0, -1 }, { 1, 1 }, { 1.0f, 0.0f, 0.0f } },
+                { { -0.5f, -0.5f, 3.0f }, { 0, 0, -1 }, { 0, 1 }, { 1.0f, 0.0f, 0.0f } }
+            };
+            const uint32_t quadIdx[6] = { 0, 1, 2, 0, 2, 3 };
+
+            rt::RenderState3D state{};
+            state.view       = rt::Mat4f::lookAt({ 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 });
+            state.projection = rt::Mat4f::perspective(rt::math::kHalfPi, 1.0f, 0.5f, 20.0f);
+            state.light.enabled = false;
+
+            // Draw NEAR first, then FAR -> depth test must preserve NEAR red at center!
+            target.clear(rt::packRGBA(0, 0, 0, 255));
+            rt::clearDepthBuffer(depthBuf.data(), kW, kH);
+            rt::drawMeshIndexed(target, depthBuf.data(), nearQuad, 4, quadIdx, 6, state);
+            rt::drawMeshIndexed(target, depthBuf.data(), farQuad, 4, quadIdx, 6, state);
+
+            const uint32_t centerNearFirst = target.getPixel(32, 32);
+            const uint32_t outerNearFirst  = target.getPixel(22, 32);
+            PRISMX_ASSERT(rt::unpackR(centerNearFirst) == 255 && rt::unpackG(centerNearFirst) == 0);
+            PRISMX_ASSERT(rt::unpackG(outerNearFirst)  == 255 && rt::unpackR(outerNearFirst)  == 0);
+            const float zNear = depthBuf[32 * kW + 32];
+            const float zFar  = depthBuf[32 * kW + 22];
+            PRISMX_ASSERT(zNear > 0.0f && zNear < zFar && zFar < 1.0f);
+
+            // Draw FAR first, then NEAR -> must yield identical occlusion result!
+            target.clear(rt::packRGBA(0, 0, 0, 255));
+            rt::clearDepthBuffer(depthBuf.data(), kW, kH);
+            rt::drawMeshIndexed(target, depthBuf.data(), farQuad, 4, quadIdx, 6, state);
+            rt::drawMeshIndexed(target, depthBuf.data(), nearQuad, 4, quadIdx, 6, state);
+            PRISMX_ASSERT(target.getPixel(32, 32) == centerNearFirst);
+            PRISMX_ASSERT(target.getPixel(22, 32) == outerNearFirst);
+        }
+
+        // 6. 3D Rasterizer: Homogeneous Frustum Near-Plane Clipping (Zero NaN / Zero OOB)
+        {
+            constexpr uint32_t kW = 64;
+            constexpr uint32_t kH = 64;
+            constexpr size_t kGuard = 64;
+            constexpr uint32_t kColorGuard = 0xCAFEBABEu;
+            constexpr float kDepthGuard = -777.0f;
+
+            std::vector<uint32_t> colorPadded(kGuard * 2 + kW * kH, kColorGuard);
+            std::vector<float> depthPadded(kGuard * 2 + kW * kH, kDepthGuard);
+            rt::Surface32 target{ colorPadded.data() + kGuard, kW, kH, kW };
+            float* depthPtr = depthPadded.data() + kGuard;
+            target.clear(rt::packRGBA(0, 0, 0, 255));
+            rt::clearDepthBuffer(depthPtr, kW, kH);
+
+            // Vertex 0 is BEHIND camera (z = -1.5, w_clip < 0!), vertices 1 & 2 are in front (z = 4.0)
+            const rt::Vertex3D clipTri[3] = {
+                { {  0.0f,  0.0f, -1.5f }, { 0, 0, -1 }, { 0.5f, 0.0f }, { 1.0f, 0.5f, 0.0f } },
+                { { -2.0f, -1.5f,  4.0f }, { 0, 0, -1 }, { 0.0f, 1.0f }, { 1.0f, 0.5f, 0.0f } },
+                { {  2.0f, -1.5f,  4.0f }, { 0, 0, -1 }, { 1.0f, 1.0f }, { 1.0f, 0.5f, 0.0f } }
+            };
+            const uint32_t triIdx[3] = { 0, 1, 2 };
+
+            rt::RenderState3D state{};
+            state.view       = rt::Mat4f::lookAt({ 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 });
+            state.projection = rt::Mat4f::perspective(rt::math::kHalfPi, 1.0f, 1.0f, 50.0f);
+            state.light.enabled = false;
+
+            const rt::RasterStats stats = rt::drawMeshIndexed(target, depthPtr, clipTri, 3, triIdx, 3, state);
+            PRISMX_ASSERT(stats.trianglesSubmitted == 1);
+            PRISMX_ASSERT(stats.trianglesClipped == 1);
+            PRISMX_ASSERT(stats.trianglesRasterized >= 1);
+            PRISMX_ASSERT(stats.pixelsShaded > 50);
+
+            // Upper half of screen (y < 32) should remain unshaded (no behind-camera projection wrap!)
+            for (uint32_t y = 0; y < 28; ++y) {
+                for (uint32_t x = 0; x < kW; ++x) {
+                    PRISMX_ASSERT(target.getPixel(int32_t(x), int32_t(y)) == rt::packRGBA(0, 0, 0, 255));
+                }
+            }
+            // All depth entries must be finite and within [0, 1]
+            for (uint32_t i = 0; i < kW * kH; ++i) {
+                PRISMX_ASSERT(std::isfinite(depthPtr[i]));
+                PRISMX_ASSERT(depthPtr[i] >= 0.0f && depthPtr[i] <= 1.0f);
+            }
+            // Guard sentinels must be 100% intact
+            for (size_t i = 0; i < kGuard; ++i) {
+                PRISMX_ASSERT(colorPadded[i] == kColorGuard);
+                PRISMX_ASSERT(colorPadded[kGuard + kW * kH + i] == kColorGuard);
+                PRISMX_ASSERT(depthPadded[i] == kDepthGuard);
+                PRISMX_ASSERT(depthPadded[kGuard + kW * kH + i] == kDepthGuard);
+            }
+        }
+
+        // 7. 3D Rasterizer: Perspective-Correct 1/w UV Midpoint Verification
+        {
+            constexpr uint32_t kW = 128;
+            constexpr uint32_t kH = 64;
+            std::vector<uint32_t> colorBuf(kW * kH, 0u);
+            std::vector<float> depthBuf(kW * kH, 1.0f);
+            rt::Surface32 target{ colorBuf.data(), kW, kH, kW };
+            target.clear(rt::packRGBA(0, 0, 0, 255));
+            rt::clearDepthBuffer(depthBuf.data(), kW, kH);
+
+            // 256x1 horizontal ramp texture: R(u) = round(u * 255)
+            std::vector<uint32_t> rampTex(256);
+            for (uint32_t i = 0; i < 256; ++i) {
+                rampTex[i] = rt::packRGBA(static_cast<uint8_t>(i), 0, 0, 255);
+            }
+            rt::TextureView tex{};
+            tex.pixels = rampTex.data();
+            tex.width = 256;
+            tex.height = 1;
+            tex.pitchPixels = 256;
+            tex.filter = rt::TextureFilter::Bilinear;
+            tex.wrap = rt::TextureWrap::Clamp;
+
+            // Left edge at z=1 (x=-1 => ndcX=-1, u=0), right edge at z=3 (x=+3 => ndcX=+1, u=1).
+            // Screen-space center (ndcX=0) has true perspective-correct u = 0.25 (R ~ 64),
+            // whereas affine interpolation would errantly produce u = 0.50 (R ~ 128).
+            const rt::Vertex3D tiltedQuad[4] = {
+                { { -1.0f,  1.0f, 1.0f }, { 0, 0, -1 }, { 0.0f, 0.0f }, { 1, 1, 1 } },
+                { {  3.0f,  3.0f, 3.0f }, { 0, 0, -1 }, { 1.0f, 0.0f }, { 1, 1, 1 } },
+                { {  3.0f, -3.0f, 3.0f }, { 0, 0, -1 }, { 1.0f, 1.0f }, { 1, 1, 1 } },
+                { { -1.0f, -1.0f, 1.0f }, { 0, 0, -1 }, { 0.0f, 1.0f }, { 1, 1, 1 } }
+            };
+            const uint32_t quadIdx[6] = { 0, 1, 2, 0, 2, 3 };
+
+            rt::RenderState3D state{};
+            state.view       = rt::Mat4f::lookAt({ 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 });
+            state.projection = rt::Mat4f::perspective(rt::math::kHalfPi, 1.0f, 0.5f, 20.0f);
+            state.texture    = &tex;
+            state.light.enabled = false;
+
+            rt::drawMeshIndexed(target, depthBuf.data(), tiltedQuad, 4, quadIdx, 6, state);
+
+            // Sample screen center (pixel x=64, sample at 64.5/128 ~ 0.504 -> u ~ 0.252 -> R ~ 64)
+            const uint8_t centerR = rt::unpackR(target.getPixel(64, 32));
+            PRISMX_ASSERT(std::abs(int(centerR) - 64) <= 3);
+        }
+
+        // 8. 3D Rasterizer: Textured & Lit Rotating Cube (Lambertian + Blinn-Phong + Backface Cull)
+        {
+            constexpr uint32_t kW = 96;
+            constexpr uint32_t kH = 96;
+            std::vector<uint32_t> colorBuf(kW * kH, 0u);
+            std::vector<float> depthBuf(kW * kH, 1.0f);
+            rt::Surface32 target{ colorBuf.data(), kW, kH, kW };
+
+            // 4x4 checkerboard texture
+            uint32_t checker[16]{};
+            for (uint32_t y = 0; y < 4; ++y) {
+                for (uint32_t x = 0; x < 4; ++x) {
+                    const bool odd = ((x ^ y) & 1u) != 0u;
+                    checker[y * 4 + x] = odd ? rt::packRGBA(220, 230, 240, 255) : rt::packRGBA(60, 110, 180, 255);
+                }
+            }
+            rt::TextureView tex{ checker, 4, 4, 4, rt::TextureFilter::Bilinear, rt::TextureWrap::Repeat };
+
+            // 6 faces of a unit cube (CW winding when viewed from outside)
+            const rt::Vertex3D cubeVerts[24] = {
+                // Front (-Z)
+                { {-1, 1,-1}, { 0, 0,-1}, {0,0}, {1,1,1} }, { { 1, 1,-1}, { 0, 0,-1}, {1,0}, {1,1,1} },
+                { { 1,-1,-1}, { 0, 0,-1}, {1,1}, {1,1,1} }, { {-1,-1,-1}, { 0, 0,-1}, {0,1}, {1,1,1} },
+                // Back (+Z)
+                { { 1, 1, 1}, { 0, 0, 1}, {0,0}, {1,1,1} }, { {-1, 1, 1}, { 0, 0, 1}, {1,0}, {1,1,1} },
+                { {-1,-1, 1}, { 0, 0, 1}, {1,1}, {1,1,1} }, { { 1,-1, 1}, { 0, 0, 1}, {0,1}, {1,1,1} },
+                // Left (-X)
+                { {-1, 1, 1}, {-1, 0, 0}, {0,0}, {1,1,1} }, { {-1, 1,-1}, {-1, 0, 0}, {1,0}, {1,1,1} },
+                { {-1,-1,-1}, {-1, 0, 0}, {1,1}, {1,1,1} }, { {-1,-1, 1}, {-1, 0, 0}, {0,1}, {1,1,1} },
+                // Right (+X)
+                { { 1, 1,-1}, { 1, 0, 0}, {0,0}, {1,1,1} }, { { 1, 1, 1}, { 1, 0, 0}, {1,0}, {1,1,1} },
+                { { 1,-1, 1}, { 1, 0, 0}, {1,1}, {1,1,1} }, { { 1,-1,-1}, { 1, 0, 0}, {0,1}, {1,1,1} },
+                // Top (+Y)
+                { {-1, 1, 1}, { 0, 1, 0}, {0,0}, {1,1,1} }, { { 1, 1, 1}, { 0, 1, 0}, {1,0}, {1,1,1} },
+                { { 1, 1,-1}, { 0, 1, 0}, {1,1}, {1,1,1} }, { {-1, 1,-1}, { 0, 1, 0}, {0,1}, {1,1,1} },
+                // Bottom (-Y)
+                { {-1,-1,-1}, { 0,-1, 0}, {0,0}, {1,1,1} }, { { 1,-1,-1}, { 0,-1, 0}, {1,0}, {1,1,1} },
+                { { 1,-1, 1}, { 0,-1, 0}, {1,1}, {1,1,1} }, { {-1,-1, 1}, { 0,-1, 0}, {0,1}, {1,1,1} }
+            };
+            uint32_t cubeIdx[36]{};
+            for (uint32_t f = 0; f < 6; ++f) {
+                const uint32_t b = f * 4;
+                cubeIdx[f * 6 + 0] = b + 0;
+                cubeIdx[f * 6 + 1] = b + 1;
+                cubeIdx[f * 6 + 2] = b + 2;
+                cubeIdx[f * 6 + 3] = b + 0;
+                cubeIdx[f * 6 + 4] = b + 2;
+                cubeIdx[f * 6 + 5] = b + 3;
+            }
+
+            rt::RenderState3D state{};
+            state.model      = rt::Mat4f::translation(0.0f, 0.0f, 4.0f) *
+                               rt::Mat4f::rotationY(0.55f) *
+                               rt::Mat4f::rotationX(0.35f);
+            state.cameraPos  = { 0.0f, 0.0f, 0.0f };
+            state.view       = rt::Mat4f::lookAt(state.cameraPos, { 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f });
+            state.projection = rt::Mat4f::perspective(60.0f * rt::math::kDegToRad, 1.0f, 0.5f, 50.0f);
+            state.texture    = &tex;
+            state.cullMode   = rt::CullMode::Back;
+            state.light.enabled = true;
+            state.light.directionToLight = { 0.0f, 0.25f, -1.0f };
+            state.light.ambient = { 0.1f, 0.1f, 0.1f };
+            state.light.specularStrength = 0.0f;
+
+            target.clear(rt::packRGBA(0, 0, 0, 255));
+            rt::clearDepthBuffer(depthBuf.data(), kW, kH);
+            const rt::RasterStats diffStats = rt::drawMeshIndexed(target, depthBuf.data(), cubeVerts, 24, cubeIdx, 36, state);
+            PRISMX_ASSERT(diffStats.trianglesSubmitted == 12);
+            PRISMX_ASSERT(diffStats.trianglesCulled >= 4);
+            PRISMX_ASSERT(diffStats.trianglesRasterized >= 4);
+            PRISMX_ASSERT(diffStats.pixelsShaded > 500);
+
+            uint64_t diffuseLumaSum = 0;
+            for (uint32_t px : colorBuf) {
+                diffuseLumaSum += uint64_t(rt::unpackR(px)) + rt::unpackG(px) + rt::unpackB(px);
+            }
+            PRISMX_ASSERT(diffuseLumaSum > 0);
+
+            // Re-render with Blinn-Phong specular enabled -> total brightness must increase
+            state.light.specularStrength = 0.8f;
+            state.light.shininess = 16.0f;
+            target.clear(rt::packRGBA(0, 0, 0, 255));
+            rt::clearDepthBuffer(depthBuf.data(), kW, kH);
+            rt::drawMeshIndexed(target, depthBuf.data(), cubeVerts, 24, cubeIdx, 36, state);
+
+            uint64_t specLumaSum = 0;
+            for (uint32_t px : colorBuf) {
+                specLumaSum += uint64_t(rt::unpackR(px)) + rt::unpackG(px) + rt::unpackB(px);
+            }
+            PRISMX_ASSERT(specLumaSum > diffuseLumaSum);
+        }
+
+    PRISMX_PASS()
+    return 0;
+}
+
 int main() {
     try {
         std::cout << "========================================================\n";
@@ -17892,9 +18344,10 @@ int main() {
     if (Test_PrismX_Official_DirectComposition_ClothDynamics_Architecture() != 0) return 1;
     if (Test_PrismX_Official_DirectComposition_RigidBody_Architecture() != 0) return 1;
     if (Test_Audit_Hardening_Regressions() != 0) return 1;
+    if (Test_PrismX_Freestanding_RT() != 0) return 1;
 
     std::cout << "========================================================\n";
-    std::cout << " ALL PRISMX GRAPHICS SUBSYSTEM TESTS PASSED! (183/183)  \n";
+    std::cout << " ALL PRISMX GRAPHICS SUBSYSTEM TESTS PASSED! (184/184)  \n";
     std::cout << "========================================================\n";
     return 0;
     } catch (const std::exception& e) {

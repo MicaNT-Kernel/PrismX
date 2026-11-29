@@ -47,8 +47,12 @@ endif()
 add_executable(prismx_tests tests/test_main.cpp)
 target_link_libraries(prismx_tests PRIVATE prismx)
 
+add_executable(prismx_rt_standalone_test tests/test_prismx_rt_standalone.cpp)
+target_link_libraries(prismx_rt_standalone_test PRIVATE prismx)
+
 enable_testing()
 add_test(NAME PrismXCoreTests COMMAND prismx_tests)
+add_test(NAME PrismXFreestandingRTStandalone COMMAND prismx_rt_standalone_test)
 
 # Standalone Examples
 add_executable(prismx_cube_demo examples/cube_3d_demo.cpp)
@@ -69,6 +73,7 @@ target_link_libraries(prismx_multimedia_demo PRIVATE prismx)
 # Output binaries to bin/
 set_target_properties(
     prismx_tests
+    prismx_rt_standalone_test
     prismx_cube_demo
     prismx_d3d12_demo
     prismx_shader_vm_demo
