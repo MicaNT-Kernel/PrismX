@@ -48,3 +48,51 @@ jobs:
       - name: Run Standalone Test Suite
         run: |
           ctest --test-dir build -C Release --output-on-failure
+
+  ubuntu-asan-ubsan:
+    name: ubuntu-latest - clang ASan+UBSan+LSan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Clang & Ninja on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build
+
+      - name: Verify Freestanding x86_64-unknown-none-elf (SSE2 & NO_SIMD)
+        run: |
+          clang++ -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -target x86_64-unknown-none-elf -Iinclude -O2 -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_rt_standalone.cpp -o /tmp/rt_sse2.o
+          clang++ -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -target x86_64-unknown-none-elf -DPRISMX_RT_NO_SIMD -Iinclude -O2 -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_rt_standalone.cpp -o /tmp/rt_nosimd.o
+          clang++ -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -target x86_64-unknown-none-elf -Iinclude -O2 -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_simd_parity.cpp -o /tmp/parity_sse2.o
+          clang++ -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -target x86_64-unknown-none-elf -DPRISMX_RT_NO_SIMD -Iinclude -O2 -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_simd_parity.cpp -o /tmp/parity_nosimd.o
+
+      - name: Configure CMake (ASan + UBSan)
+        run: |
+          cmake -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build All PrismX Targets (ASan + UBSan)
+        run: |
+          cmake --build build-asan
+
+      - name: Run All PrismX Tests (ASan + UBSan + LSan)
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ctest --test-dir build-asan --output-on-failure

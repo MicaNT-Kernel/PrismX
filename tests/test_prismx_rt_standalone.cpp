@@ -8,7 +8,24 @@
 
 #include "prismx/prismx_rt.hpp"
 
+#if defined(PRISMX_RT_NO_SIMD)
+static_assert(PRISMX_RT_HAS_SSE2 == 0, "PRISMX_RT_NO_SIMD must disable SSE2");
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#  if defined(__has_include) && __has_include(<emmintrin.h>)
+static_assert(PRISMX_RT_HAS_SSE2 == 1, "x86_64/SSE2 builds must enable SSE2");
+#  endif
+#endif
+
 namespace {
+
+constexpr std::uint32_t verifyConstexprSurfaceOps() noexcept {
+    std::uint32_t buf[16]{};
+    prismx::rt::Surface32 s{ buf, 4u, 4u, 4u };
+    s.clear(0xFF102030u);
+    s.fillRect(1, 1, 2, 2, 0xFF405060u);
+    return buf[0] ^ buf[5];
+}
+static_assert(verifyConstexprSurfaceOps() == (0xFF102030u ^ 0xFF405060u));
 
 int verifyFreestandingRuntime() noexcept {
     namespace rt = prismx::rt;

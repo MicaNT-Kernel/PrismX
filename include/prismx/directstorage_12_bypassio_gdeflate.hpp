@@ -478,8 +478,10 @@ public:
     int32_t CreateQueue2(const DSTORAGE_QUEUE_DESC* desc,
                          const IID& riid, void** ppv) override {
         if (!desc || !ppv) return -2147467261; // E_POINTER
-        auto queue = new DirectStorage12QueueImpl(*desc);
-        return queue->QueryInterface(riid, ppv);
+        auto* queue = new DirectStorage12QueueImpl(*desc);
+        int32_t hr = queue->QueryInterface(riid, ppv);
+        queue->Release();
+        return hr;
     }
 
 private:
@@ -489,8 +491,9 @@ private:
 
 inline ComPtr<IDStorageFactory2> CreateDirectStorage12Factory() {
     ComPtr<IDStorageFactory2> factory;
-    auto impl = new DirectStorage12FactoryImpl();
+    auto* impl = new DirectStorage12FactoryImpl();
     impl->QueryInterface(IID_IDStorageFactory2, factory.PutVoid());
+    impl->Release();
     return factory;
 }
 

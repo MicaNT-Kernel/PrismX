@@ -216,11 +216,22 @@ inline int32_t Export_vkQueueSubmit(void* /*queue*/, uint32_t /*submitCount*/, c
     return 0;
 }
 
+// Forward declarations for canonical typed Vulkan wrappers returned by ProcAddr loaders
+inline PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance inst, const char* name);
+inline PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice dev, const char* name);
+inline int32_t vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, const void* pAllocator, VkInstance* pInstance);
+inline void vkDestroyInstance(VkInstance instance, const void* pAllocator);
+inline int32_t vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pCount, VkPhysicalDevice* pDevs);
+inline void vkGetPhysicalDeviceProperties(VkPhysicalDevice physDev, VkPhysicalDeviceProperties* pProps);
+inline int32_t vkCreateDevice(VkPhysicalDevice physDev, const VkDeviceCreateInfo* pCreateInfo, const void* pAllocator, VkDevice* pDevice);
+inline void vkDestroyDevice(VkDevice device, const void* pAllocator);
+inline int32_t vkEnumerateInstanceExtensionProperties(const char* pLayerName, uint32_t* pCount, void* pProps);
+
 inline PFN_vkVoidFunction Export_vkGetDeviceProcAddr(void* /*device*/, const char* pName) {
     if (!pName) return nullptr;
     std::string_view name(pName);
-    if (name == "vkGetDeviceProcAddr") return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkGetDeviceProcAddr);
-    if (name == "vkDestroyDevice")     return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkDestroyDevice);
+    if (name == "vkGetDeviceProcAddr") return reinterpret_cast<PFN_vkVoidFunction>(&vkGetDeviceProcAddr);
+    if (name == "vkDestroyDevice")     return reinterpret_cast<PFN_vkVoidFunction>(&vkDestroyDevice);
     if (name == "vkGetDeviceQueue")    return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkGetDeviceQueue);
     if (name == "vkQueueSubmit")       return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkQueueSubmit);
     return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkQueueSubmit);
@@ -229,16 +240,16 @@ inline PFN_vkVoidFunction Export_vkGetDeviceProcAddr(void* /*device*/, const cha
 inline PFN_vkVoidFunction Export_vkGetInstanceProcAddr(void* /*instance*/, const char* pName) {
     if (!pName) return nullptr;
     std::string_view name(pName);
-    if (name == "vkGetInstanceProcAddr")                  return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkGetInstanceProcAddr);
-    if (name == "vkGetDeviceProcAddr")                    return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkGetDeviceProcAddr);
+    if (name == "vkGetInstanceProcAddr")                  return reinterpret_cast<PFN_vkVoidFunction>(&vkGetInstanceProcAddr);
+    if (name == "vkGetDeviceProcAddr")                    return reinterpret_cast<PFN_vkVoidFunction>(&vkGetDeviceProcAddr);
     if (name == "vkEnumerateInstanceVersion")             return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkEnumerateInstanceVersion);
-    if (name == "vkEnumerateInstanceExtensionProperties") return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkEnumerateInstanceExtensionProperties);
-    if (name == "vkCreateInstance")                       return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkCreateInstance);
-    if (name == "vkDestroyInstance")                      return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkDestroyInstance);
-    if (name == "vkEnumeratePhysicalDevices")             return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkEnumeratePhysicalDevices);
-    if (name == "vkGetPhysicalDeviceProperties")          return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkGetPhysicalDeviceProperties);
-    if (name == "vkCreateDevice")                         return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkCreateDevice);
-    if (name == "vkDestroyDevice")                        return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkDestroyDevice);
+    if (name == "vkEnumerateInstanceExtensionProperties") return reinterpret_cast<PFN_vkVoidFunction>(&vkEnumerateInstanceExtensionProperties);
+    if (name == "vkCreateInstance")                       return reinterpret_cast<PFN_vkVoidFunction>(&vkCreateInstance);
+    if (name == "vkDestroyInstance")                      return reinterpret_cast<PFN_vkVoidFunction>(&vkDestroyInstance);
+    if (name == "vkEnumeratePhysicalDevices")             return reinterpret_cast<PFN_vkVoidFunction>(&vkEnumeratePhysicalDevices);
+    if (name == "vkGetPhysicalDeviceProperties")          return reinterpret_cast<PFN_vkVoidFunction>(&vkGetPhysicalDeviceProperties);
+    if (name == "vkCreateDevice")                         return reinterpret_cast<PFN_vkVoidFunction>(&vkCreateDevice);
+    if (name == "vkDestroyDevice")                        return reinterpret_cast<PFN_vkVoidFunction>(&vkDestroyDevice);
     if (name == "vkGetDeviceQueue")                       return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkGetDeviceQueue);
     if (name == "vkQueueSubmit")                          return reinterpret_cast<PFN_vkVoidFunction>(&Export_vkQueueSubmit);
     return nullptr;

@@ -512,7 +512,18 @@ public:
         double avgLat = (iterations > 0) ? (elapsed.count() / iterations) : 0.0;
         m_visual->SetDispatchLatencyUs(avgLat);
 
-        return (avgLat < 75.0);
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
+        constexpr double kBudgetUs = 750.0;
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+        constexpr double kBudgetUs = 750.0;
+#  else
+        constexpr double kBudgetUs = 75.0;
+#  endif
+#else
+        constexpr double kBudgetUs = 75.0;
+#endif
+        return (avgLat < kBudgetUs);
     }
 
     // Comprehensive self-test validating all architectural pillars of Milestone 180

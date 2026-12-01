@@ -1416,12 +1416,12 @@ int Test_DirectComposition_Subsystem() {
     PRISMX_ASSERT(SUCCEEDED(hr));
     PRISMX_ASSERT(surface->GetWidth() == 128 && surface->GetHeight() == 128);
 
-    void* pUpdateObj = nullptr;
+    ComPtr<IUnknown> updateObj;
     DCOMP_POINT updateOffset{};
     DCOMP_RECT drawRect{ 0, 0, 64, 64 };
-    hr = surface->BeginDraw(&drawRect, IID_IDCompositionSurface, &pUpdateObj, &updateOffset);
+    hr = surface->BeginDraw(&drawRect, IID_IDCompositionSurface, updateObj.PutVoid(), &updateOffset);
     PRISMX_ASSERT(SUCCEEDED(hr));
-    PRISMX_ASSERT(pUpdateObj != nullptr);
+    PRISMX_ASSERT(updateObj.Get() != nullptr);
 
     // Paint solid color into surface buffer
     uint8_t* pBuf = surface->GetBuffer();
@@ -1432,6 +1432,7 @@ int Test_DirectComposition_Subsystem() {
         pBuf[i * 4 + 2] = 0xE0; // B
         pBuf[i * 4 + 3] = 0xFF; // A
     }
+    updateObj.Reset();
     hr = surface->EndDraw();
     PRISMX_ASSERT(SUCCEEDED(hr));
 
@@ -18155,6 +18156,589 @@ int Test_PrismX_Freestanding_RT() {
     return 0;
 }
 
+int Test_PrismX_SIMD_Parity() {
+    PRISMX_TEST("Test_PrismX_SIMD_Parity")
+        namespace rt = prismx::rt;
+
+        auto crc32Buf = [](const void* data, size_t bytes) noexcept -> uint32_t {
+            const auto* p = static_cast<const uint8_t*>(data);
+            uint32_t crc = 0xFFFFFFFFu;
+            for (size_t i = 0; i < bytes; ++i) {
+                crc ^= static_cast<uint32_t>(p[i]);
+                for (int b = 0; b < 8; ++b) {
+                    crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+                }
+            }
+            return ~crc;
+        };
+
+        auto seedSurface = [](std::vector<uint32_t>& buf, uint32_t w, uint32_t h, uint32_t pitch, int mode) {
+            constexpr uint32_t kGuard = 0xDEADBEEFu;
+            buf.assign(static_cast<size_t>(h) * pitch, kGuard);
+            for (uint32_t y = 0; y < h; ++y) {
+                uint32_t* row = buf.data() + static_cast<size_t>(y) * pitch;
+                for (uint32_t x = 0; x < w; ++x) {
+                    uint8_t r = static_cast<uint8_t>((x * 37u + y * 17u) & 0xFFu);
+                    uint8_t g = static_cast<uint8_t>((x * 13u + y * 53u + 7u) & 0xFFu);
+                    uint8_t b = static_cast<uint8_t>((x * 71u + y * 29u + 19u) & 0xFFu);
+                    uint8_t a = 255u;
+                    if (mode == 1) {
+                        a = 0u;
+                    } else if (mode == 2) {
+                        constexpr uint8_t kSemi[6] = { 1u, 63u, 127u, 128u, 191u, 254u };
+                        a = kSemi[(x + y * 3u) % 6u];
+                    } else if (mode == 3) {
+                        constexpr uint8_t kMix[16] = {
+                            255u, 255u, 255u, 255u,
+                              0u,   0u,   0u,   0u,
+                            255u, 255u, 255u, 254u,
+                              0u, 128u, 255u,   1u
+                        };
+                        a = kMix[(x + y) & 15u];
+                    }
+                    row[x] = rt::packBGRA(b, g, r, a);
+                }
+            }
+        };
+
+        auto clearScalar = [](const rt::Surface32& s, uint32_t bgra) {
+            for (uint32_t y = 0; y < s.height; ++y) {
+                rt::detail::scalar::fillRowU32(s.rowPtr(y), s.width, bgra);
+            }
+        };
+
+        auto fillRectScalar = [](const rt::Surface32& s, int32_t x, int32_t y, int32_t w, int32_t h,
+                                 uint32_t bgra, const rt::RectI* clip) {
+            if (!s.isValid() || w <= 0 || h <= 0) return;
+            rt::RectI r = rt::RectI{ x, y, w, h }.intersect(s.bounds());
+            if (clip) r = r.intersect(*clip);
+            if (r.isEmpty()) return;
+            const uint32_t x0 = static_cast<uint32_t>(r.x);
+            const uint32_t y0 = static_cast<uint32_t>(r.y);
+            const uint32_t rw = static_cast<uint32_t>(r.w);
+            const uint32_t y1 = y0 + static_cast<uint32_t>(r.h);
+            for (uint32_t py = y0; py < y1; ++py) {
+                rt::detail::scalar::fillRowU32(s.rowPtr(py) + x0, rw, bgra);
+            }
+        };
+
+        auto fillRectAlphaScalar = [&](const rt::Surface32& dst, int32_t x, int32_t y, int32_t w, int32_t h,
+                                       uint32_t srcBGRA, rt::AlphaMode mode, const rt::RectI* clip) {
+            if (!dst.isValid() || w <= 0 || h <= 0) return;
+            const uint32_t sa = rt::unpackA(srcBGRA);
+            if (sa == 0u && (mode == rt::AlphaMode::Straight || (srcBGRA & 0x00FFFFFFu) == 0u)) return;
+            rt::RectI r = rt::RectI{ x, y, w, h }.intersect(dst.bounds());
+            if (clip) r = r.intersect(*clip);
+            if (r.isEmpty()) return;
+            if (sa == 255u) {
+                fillRectScalar(dst, r.x, r.y, r.w, r.h, srcBGRA, nullptr);
+                return;
+            }
+            const uint32_t x0 = static_cast<uint32_t>(r.x);
+            const uint32_t y0 = static_cast<uint32_t>(r.y);
+            const uint32_t rw = static_cast<uint32_t>(r.w);
+            const uint32_t y1 = y0 + static_cast<uint32_t>(r.h);
+            for (uint32_t py = y0; py < y1; ++py) {
+                uint32_t* row = dst.rowPtr(py) + x0;
+                if (mode == rt::AlphaMode::Premultiplied) {
+                    rt::detail::scalar::blendRowPremul(row, rw, srcBGRA);
+                } else {
+                    rt::detail::scalar::blendRowStraight(row, rw, srcBGRA);
+                }
+            }
+        };
+
+        // 1. Surface32::clear & Surface32::fillRect exact bit-for-bit & CRC32 parity
+        const uint32_t testWidths[] = { 1, 2, 3, 4, 5, 7, 8, 9, 13, 15, 16, 17, 31, 33, 63, 65 };
+        for (uint32_t w : testWidths) {
+            const uint32_t h = 5, pitch = w + 7;
+            std::vector<uint32_t> simdBuf(static_cast<size_t>(h) * pitch, 0xCAFEBABEu);
+            std::vector<uint32_t> scalarBuf = simdBuf;
+            rt::Surface32 sSimd{ simdBuf.data(), w, h, pitch };
+            rt::Surface32 sScalar{ scalarBuf.data(), w, h, pitch };
+            const uint32_t col = rt::packBGRA(0x33, 0x77, 0xBB, 0xEE);
+            sSimd.clear(col);
+            clearScalar(sScalar, col);
+            PRISMX_ASSERT(simdBuf == scalarBuf);
+            PRISMX_ASSERT(crc32Buf(simdBuf.data(), simdBuf.size() * 4) == crc32Buf(scalarBuf.data(), scalarBuf.size() * 4));
+        }
+        {
+            const uint32_t w = 37, h = 19, pitch = 43;
+            std::vector<uint32_t> simdBuf, scalarBuf;
+            seedSurface(simdBuf, w, h, pitch, 0);
+            scalarBuf = simdBuf;
+            rt::Surface32 sSimd{ simdBuf.data(), w, h, pitch };
+            rt::Surface32 sScalar{ scalarBuf.data(), w, h, pitch };
+            const rt::RectI clip{ 3, 2, 29, 14 };
+            const rt::RectI rects[] = { {0,0,1,3}, {1,1,7,4}, {2,3,13,5}, {-5,-3,22,11}, {25,10,30,20} };
+            for (size_t i = 0; i < 5; ++i) {
+                const uint32_t c = rt::packBGRA(uint8_t(i * 40 + 10), uint8_t(i * 30 + 20), uint8_t(i * 50 + 30), 255);
+                const rt::RectI* cp = (i & 1) ? &clip : nullptr;
+                sSimd.fillRect(rects[i].x, rects[i].y, rects[i].w, rects[i].h, c, cp);
+                fillRectScalar(sScalar, rects[i].x, rects[i].y, rects[i].w, rects[i].h, c, cp);
+                PRISMX_ASSERT(simdBuf == scalarBuf);
+                PRISMX_ASSERT(crc32Buf(simdBuf.data(), simdBuf.size() * 4) == crc32Buf(scalarBuf.data(), scalarBuf.size() * 4));
+            }
+        }
+
+        // 2. clearDepthBuffer exact bit-for-bit & CRC32 parity (including -0.0f sign bit!)
+        {
+            const float depthVals[] = { 0.0f, -0.0f, 0.5f, 1.0f, 0.1234567f };
+            for (uint32_t w : testWidths) {
+                const uint32_t h = 4, pitch = w + 5;
+                for (float v : depthVals) {
+                    std::vector<float> dSimd(static_cast<size_t>(h) * pitch, -999.0f);
+                    std::vector<float> dScalar = dSimd;
+                    rt::clearDepthBuffer(dSimd.data(), w, h, pitch, v);
+                    for (uint32_t y = 0; y < h; ++y) {
+                        rt::detail::scalar::fillRowF32(dScalar.data() + static_cast<size_t>(y) * pitch, w, v);
+                    }
+                    PRISMX_ASSERT(std::memcmp(dSimd.data(), dScalar.data(), dSimd.size() * sizeof(float)) == 0);
+                    PRISMX_ASSERT(crc32Buf(dSimd.data(), dSimd.size() * sizeof(float)) == crc32Buf(dScalar.data(), dScalar.size() * sizeof(float)));
+                }
+            }
+        }
+
+        // 3. fillRectAlpha exact parity across ALL alpha values 0..255 (Straight & Premultiplied,
+        //    opaque/transparent/semi/mixed dst, non-mult-4 widths, unaligned X, clipped edges)
+        {
+            const uint32_t w = 29, h = 7, pitch = 35;
+            const rt::RectI clip{ 2, 1, 23, 5 };
+            std::vector<uint32_t> simdBuf, scalarBuf;
+            for (int dstMode = 0; dstMode < 4; ++dstMode) {
+                for (uint32_t a = 0; a <= 255; ++a) {
+                    const uint32_t srcS = rt::packBGRA(uint8_t((a * 23 + 203) & 0xFF), uint8_t((a * 11 + 91) & 0xFF), uint8_t((a * 5 + 17) & 0xFF), uint8_t(a));
+                    const uint32_t srcP = (a % 7 == 0) ? rt::packBGRA(250, 200, 180, uint8_t(a)) : rt::premultiplyBGRA(srcS);
+                    const int32_t ox = static_cast<int32_t>((a % 5) - 1);
+                    const int32_t rw = static_cast<int32_t>(1 + (a % 29));
+                    const rt::RectI* cp = ((a & 3u) == 3u) ? &clip : nullptr;
+
+                    seedSurface(simdBuf, w, h, pitch, dstMode);
+                    scalarBuf = simdBuf;
+                    rt::Surface32 sSimd{ simdBuf.data(), w, h, pitch };
+                    rt::Surface32 sScalar{ scalarBuf.data(), w, h, pitch };
+                    rt::fillRectAlpha(sSimd, ox, 0, rw, int32_t(h), srcS, rt::AlphaMode::Straight, cp);
+                    fillRectAlphaScalar(sScalar, ox, 0, rw, int32_t(h), srcS, rt::AlphaMode::Straight, cp);
+                    PRISMX_ASSERT(simdBuf == scalarBuf);
+                    PRISMX_ASSERT(crc32Buf(simdBuf.data(), simdBuf.size() * 4) == crc32Buf(scalarBuf.data(), scalarBuf.size() * 4));
+
+                    seedSurface(simdBuf, w, h, pitch, dstMode);
+                    scalarBuf = simdBuf;
+                    rt::fillRectAlpha(sSimd, ox, 0, rw, int32_t(h), srcP, rt::AlphaMode::Premultiplied, cp);
+                    fillRectAlphaScalar(sScalar, ox, 0, rw, int32_t(h), srcP, rt::AlphaMode::Premultiplied, cp);
+                    PRISMX_ASSERT(simdBuf == scalarBuf);
+                    PRISMX_ASSERT(crc32Buf(simdBuf.data(), simdBuf.size() * 4) == crc32Buf(scalarBuf.data(), scalarBuf.size() * 4));
+                }
+            }
+        }
+
+        // 4. applyMicaBackdropBlur exact parity (fast !applyLuma && applyTint path + clipped region)
+        {
+            const uint32_t w = 31, h = 23, pitch = 37;
+            std::vector<uint32_t> simdBuf, scalarBuf;
+            std::vector<uint32_t> scratchA(pitch, 0u), scratchB(pitch, 0u);
+
+            const rt::MicaBackdropParams modes[] = {
+                { 2u, 1u, rt::packBGRA(48, 36, 28, 128), 0u, rt::AlphaMode::Straight },
+                { 2u, 2u, rt::premultiplyBGRA(rt::packBGRA(200, 100, 50, 173)), 0u, rt::AlphaMode::Premultiplied },
+                { 0u, 0u, rt::packBGRA(10, 20, 30, 255), 0u, rt::AlphaMode::Straight },
+                { 1u, 1u, rt::packBGRA(40, 30, 20, 0), 0u, rt::AlphaMode::Premultiplied }
+            };
+            const rt::RectI regions[] = { {3, 2, 23, 17}, {5, 4, 40, 30}, {1, 1, 19, 13}, {2, 3, 21, 11} };
+            for (size_t i = 0; i < 4; ++i) {
+                seedSurface(simdBuf, w, h, pitch, (i == 1) ? 3 : 0);
+                scalarBuf = simdBuf;
+                rt::Surface32 sSimd{ simdBuf.data(), w, h, pitch };
+                rt::Surface32 sScalar{ scalarBuf.data(), w, h, pitch };
+
+                rt::applyMicaBackdropBlur(sSimd, regions[i], modes[i], scratchA.data(), scratchA.size());
+
+                // Scalar reference: blur-only pass followed by scalar tint loop
+                rt::MicaBackdropParams blurOnly = modes[i];
+                blurOnly.tintBGRA = 0u;
+                blurOnly.luminosityOpacity = 0u;
+                blurOnly.tintMode = rt::AlphaMode::Straight;
+                rt::applyMicaBackdropBlur(sScalar, regions[i], blurOnly, scratchB.data(), scratchB.size());
+                fillRectAlphaScalar(sScalar, regions[i].x, regions[i].y, regions[i].w, regions[i].h,
+                                    modes[i].tintBGRA, modes[i].tintMode, nullptr);
+
+                PRISMX_ASSERT(simdBuf == scalarBuf);
+                PRISMX_ASSERT(crc32Buf(simdBuf.data(), simdBuf.size() * 4) == crc32Buf(scalarBuf.data(), scalarBuf.size() * 4));
+            }
+        }
+    PRISMX_PASS()
+    return 0;
+}
+
+int Test_PrismX_Pixel_Verification() {
+    PRISMX_TEST("Test_PrismX_Pixel_Verification")
+        namespace rt = prismx::rt;
+
+        // 1. prismx_rt: Real Non-Zero Shaded Pixels, Depth Occlusion (Both Orders),
+        //    Perspective-Correct 1/w Texturing, and Blinn-Phong Specular Peak
+        {
+            constexpr uint32_t kW = 64, kH = 64;
+            std::vector<uint32_t> colorA(kW * kH, 0u), colorB(kW * kH, 0u);
+            std::vector<float> depthA(kW * kH, 1.0f), depthB(kW * kH, 1.0f);
+            rt::Surface32 surfA{ colorA.data(), kW, kH, kW };
+            rt::Surface32 surfB{ colorB.data(), kW, kH, kW };
+            const uint32_t bg = rt::packRGBA(12, 16, 24, 255);
+
+            const rt::Vertex3D farQuad[4] = {
+                { {-4.0f,  4.0f, 6.0f}, {0, 0, -1}, {0, 0}, {1.0f, 0.5f, 0.0f} },
+                { { 4.0f,  4.0f, 6.0f}, {0, 0, -1}, {1, 0}, {1.0f, 0.5f, 0.0f} },
+                { { 4.0f, -4.0f, 6.0f}, {0, 0, -1}, {1, 1}, {1.0f, 0.5f, 0.0f} },
+                { {-4.0f, -4.0f, 6.0f}, {0, 0, -1}, {0, 1}, {1.0f, 0.5f, 0.0f} }
+            };
+            const rt::Vertex3D nearQuad[4] = {
+                { {-0.45f,  0.45f, 2.5f}, {0, 0, -1}, {0, 0}, {0.0f, 0.9f, 1.0f} },
+                { { 0.45f,  0.45f, 2.5f}, {0, 0, -1}, {1, 0}, {0.0f, 0.9f, 1.0f} },
+                { { 0.45f, -0.45f, 2.5f}, {0, 0, -1}, {1, 1}, {0.0f, 0.9f, 1.0f} },
+                { {-0.45f, -0.45f, 2.5f}, {0, 0, -1}, {0, 1}, {0.0f, 0.9f, 1.0f} }
+            };
+            const uint32_t idx[6] = { 0, 1, 2, 0, 2, 3 };
+
+            rt::RenderState3D st{};
+            st.view = rt::Mat4f::lookAt({0, 0, 0}, {0, 0, 1}, {0, 1, 0});
+            st.projection = rt::Mat4f::perspective(rt::math::kHalfPi, 1.0f, 0.5f, 20.0f);
+            st.light.enabled = false;
+
+            // Near-then-Far
+            surfA.clear(bg);
+            rt::clearDepthBuffer(depthA.data(), kW, kH);
+            auto s1 = rt::drawMeshIndexed(surfA, depthA.data(), nearQuad, 4, idx, 6, st);
+            auto s2 = rt::drawMeshIndexed(surfA, depthA.data(), farQuad, 4, idx, 6, st);
+            PRISMX_ASSERT(s1.pixelsShaded > 100 && s2.pixelsShaded > 100);
+
+            // Far-then-Near
+            surfB.clear(bg);
+            rt::clearDepthBuffer(depthB.data(), kW, kH);
+            rt::drawMeshIndexed(surfB, depthB.data(), farQuad, 4, idx, 6, st);
+            rt::drawMeshIndexed(surfB, depthB.data(), nearQuad, 4, idx, 6, st);
+
+            // Exact occlusion parity regardless of draw order
+            PRISMX_ASSERT(colorA == colorB);
+            const uint32_t centerPx = surfA.getPixel(32, 32);
+            const uint32_t outerPx  = surfA.getPixel(16, 32);
+            PRISMX_ASSERT(rt::unpackB(centerPx) >= 250 && rt::unpackG(centerPx) >= 225 && rt::unpackR(centerPx) <= 5);
+            PRISMX_ASSERT(rt::unpackR(outerPx)  >= 250 && rt::unpackG(outerPx)  >= 120 && rt::unpackB(outerPx)  <= 5);
+            PRISMX_ASSERT(depthA[32 * kW + 32] < depthA[32 * kW + 16]);
+
+            // Perspective-correct 1/w texturing on strongly foreshortened quad (z=1 to z=5 -> u_center ~ 1/6 -> R ~ 43)
+            constexpr uint32_t kPW = 128, kPH = 64;
+            std::vector<uint32_t> pColor(kPW * kPH, 0u);
+            std::vector<float> pDepth(kPW * kPH, 1.0f);
+            rt::Surface32 pSurf{ pColor.data(), kPW, kPH, kPW };
+            pSurf.clear(rt::packRGBA(0, 0, 0, 255));
+            rt::clearDepthBuffer(pDepth.data(), kPW, kPH);
+            std::vector<uint32_t> ramp(256);
+            for (uint32_t i = 0; i < 256; ++i) ramp[i] = rt::packRGBA(uint8_t(i), 0, 0, 255);
+            rt::TextureView rampView{ ramp.data(), 256, 1, 256, rt::TextureFilter::Bilinear, rt::TextureWrap::Clamp };
+            const rt::Vertex3D perspQuad[4] = {
+                { {-1.0f,  1.0f, 1.0f}, {0, 0, -1}, {0.0f, 0.0f}, {1, 1, 1} },
+                { { 5.0f,  5.0f, 5.0f}, {0, 0, -1}, {1.0f, 0.0f}, {1, 1, 1} },
+                { { 5.0f, -5.0f, 5.0f}, {0, 0, -1}, {1.0f, 1.0f}, {1, 1, 1} },
+                { {-1.0f, -1.0f, 1.0f}, {0, 0, -1}, {0.0f, 1.0f}, {1, 1, 1} }
+            };
+            st.texture = &rampView;
+            rt::drawMeshIndexed(pSurf, pDepth.data(), perspQuad, 4, idx, 6, st);
+            const uint8_t perspCenterR = rt::unpackR(pSurf.getPixel(64, 32));
+            PRISMX_ASSERT(std::abs(int(perspCenterR) - 43) <= 4); // Affine would errantly give ~128!
+
+            // Blinn-Phong localized specular highlight peak verification
+            st.texture = nullptr;
+            st.cameraPos = {0.0f, 0.0f, 0.0f};
+            st.light.enabled = true;
+            st.light.directionToLight = {0.0f, 0.0f, -1.0f};
+            st.light.ambient = {0.05f, 0.05f, 0.05f};
+            st.light.color = {1.0f, 1.0f, 1.0f};
+            const rt::Vertex3D litQuad[4] = {
+                { {-2.5f,  2.5f, 3.0f}, {0, 0, -1}, {0, 0}, {0.3f, 0.4f, 0.5f} },
+                { { 2.5f,  2.5f, 3.0f}, {0, 0, -1}, {1, 0}, {0.3f, 0.4f, 0.5f} },
+                { { 2.5f, -2.5f, 3.0f}, {0, 0, -1}, {1, 1}, {0.3f, 0.4f, 0.5f} },
+                { {-2.5f, -2.5f, 3.0f}, {0, 0, -1}, {0, 1}, {0.3f, 0.4f, 0.5f} }
+            };
+            st.light.specularStrength = 0.0f;
+            surfA.clear(bg);
+            rt::clearDepthBuffer(depthA.data(), kW, kH);
+            rt::drawMeshIndexed(surfA, depthA.data(), litQuad, 4, idx, 6, st);
+            const uint8_t diffCenterR = rt::unpackR(surfA.getPixel(32, 32));
+
+            st.light.specularStrength = 0.55f;
+            st.light.shininess = 32.0f;
+            surfB.clear(bg);
+            rt::clearDepthBuffer(depthB.data(), kW, kH);
+            rt::drawMeshIndexed(surfB, depthB.data(), litQuad, 4, idx, 6, st);
+            const uint8_t specCenterR = rt::unpackR(surfB.getPixel(32, 32));
+            const uint8_t specEdgeR   = rt::unpackR(surfB.getPixel(8, 8));
+            PRISMX_ASSERT(specCenterR > diffCenterR + 80);
+            PRISMX_ASSERT(specCenterR > specEdgeR + 10);
+        }
+
+        // 2. Direct3D 11 Software Rasterizer: Real Rendered Pixels, Depth Occlusion & Perspective-Correct UV
+        {
+            DXGI_SWAP_CHAIN_DESC scDesc{};
+            scDesc.BufferDesc.Width = 64;
+            scDesc.BufferDesc.Height = 64;
+            scDesc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            scDesc.BufferCount = 1;
+
+            ComPtr<ID3D11Device> device;
+            ComPtr<ID3D11DeviceContext> ctx;
+            ComPtr<IDXGISwapChain> swapChain;
+            PRISMX_ASSERT(SUCCEEDED(D3D11CreateDeviceAndSwapChain(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, 7,
+                &scDesc, swapChain.Put(), device.Put(), nullptr, ctx.Put())));
+
+            ComPtr<IDXGISurface> dxgiSurface;
+            PRISMX_ASSERT(SUCCEEDED(swapChain->GetBuffer(0, IID_IDXGISurface, dxgiSurface.PutVoid())));
+            ComPtr<ID3D11RenderTargetView> rtv;
+            PRISMX_ASSERT(SUCCEEDED(device->CreateRenderTargetView(
+                reinterpret_cast<ID3D11Resource*>(dxgiSurface.Get()), nullptr, rtv.Put())));
+
+            D3D11_TEXTURE2D_DESC depthTexDesc{};
+            depthTexDesc.Width = 64;
+            depthTexDesc.Height = 64;
+            depthTexDesc.MipLevels = 1;
+            depthTexDesc.ArraySize = 1;
+            depthTexDesc.Format = DXGI_FORMAT_D32_FLOAT;
+            ComPtr<ID3D11Texture2D> depthTex;
+            PRISMX_ASSERT(SUCCEEDED(device->CreateTexture2D(&depthTexDesc, nullptr, depthTex.Put())));
+            ComPtr<ID3D11DepthStencilView> dsv;
+            PRISMX_ASSERT(SUCCEEDED(device->CreateDepthStencilView(depthTex.Get(), nullptr, dsv.Put())));
+
+            ID3D11RenderTargetView* rtvs[1] = { rtv.Get() };
+            ctx->OMSetRenderTargets(1, rtvs, dsv.Get());
+            D3D11_VIEWPORT vp{ 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+            ctx->RSSetViewports(1, &vp);
+            ctx->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+            // 2a. Depth occlusion ordering in BOTH draw orders (Near Red z=0.2 vs Far Green z=0.8)
+            const VertexPositionColor farVerts[6] = {
+                {-0.8f,  0.8f, 0.8f, 0.0f, 1.0f, 0.0f, 1.0f},
+                { 0.8f,  0.8f, 0.8f, 0.0f, 1.0f, 0.0f, 1.0f},
+                { 0.8f, -0.8f, 0.8f, 0.0f, 1.0f, 0.0f, 1.0f},
+                {-0.8f,  0.8f, 0.8f, 0.0f, 1.0f, 0.0f, 1.0f},
+                { 0.8f, -0.8f, 0.8f, 0.0f, 1.0f, 0.0f, 1.0f},
+                {-0.8f, -0.8f, 0.8f, 0.0f, 1.0f, 0.0f, 1.0f}
+            };
+            const VertexPositionColor nearVerts[6] = {
+                {-0.35f,  0.35f, 0.2f, 1.0f, 0.0f, 0.0f, 1.0f},
+                { 0.35f,  0.35f, 0.2f, 1.0f, 0.0f, 0.0f, 1.0f},
+                { 0.35f, -0.35f, 0.2f, 1.0f, 0.0f, 0.0f, 1.0f},
+                {-0.35f,  0.35f, 0.2f, 1.0f, 0.0f, 0.0f, 1.0f},
+                { 0.35f, -0.35f, 0.2f, 1.0f, 0.0f, 0.0f, 1.0f},
+                {-0.35f, -0.35f, 0.2f, 1.0f, 0.0f, 0.0f, 1.0f}
+            };
+            auto makeVB = [&](const void* data, uint32_t bytes) -> ComPtr<ID3D11Buffer> {
+                D3D11_BUFFER_DESC bd{ bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+                D3D11_SUBRESOURCE_DATA sd{ data, 0, 0 };
+                ComPtr<ID3D11Buffer> b;
+                PRISMX_ASSERT(SUCCEEDED(device->CreateBuffer(&bd, &sd, b.Put())));
+                return b;
+            };
+            auto vbFar  = makeVB(farVerts, sizeof(farVerts));
+            auto vbNear = makeVB(nearVerts, sizeof(nearVerts));
+            const float clearBlack[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            uint32_t stride = sizeof(VertexPositionColor), offset = 0;
+
+            for (int order = 0; order < 2; ++order) {
+                ctx->ClearRenderTargetView(rtv.Get(), clearBlack);
+                ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+                ID3D11Buffer* first[1]  = { (order == 0) ? vbNear.Get() : vbFar.Get() };
+                ID3D11Buffer* second[1] = { (order == 0) ? vbFar.Get()  : vbNear.Get() };
+                ctx->IASetVertexBuffers(0, 1, first, &stride, &offset);
+                ctx->Draw(6, 0);
+                ctx->IASetVertexBuffers(0, 1, second, &stride, &offset);
+                ctx->Draw(6, 0);
+
+                void* mapped = nullptr;
+                uint32_t pitch = 0;
+                PRISMX_ASSERT(SUCCEEDED(dxgiSurface->Map(&mapped, &pitch)));
+                const auto* px = static_cast<const uint32_t*>(mapped);
+                const uint32_t center = px[32 * 64 + 32];
+                const uint32_t outer  = px[32 * 64 + 16];
+                const uint32_t corner = px[2 * 64 + 2];
+                PRISMX_ASSERT(rt::unpackR(center) >= 250 && rt::unpackG(center) == 0);
+                PRISMX_ASSERT(rt::unpackG(outer)  >= 250 && rt::unpackR(outer)  == 0);
+                PRISMX_ASSERT(corner == 0xFF000000u);
+                dxgiSurface->Unmap();
+            }
+
+            // 2b. D3D11 Perspective-correct 1/w texturing on foreshortened quad (z=1 to z=3 -> u_center ~ 0.25 -> R ~ 64)
+            std::vector<uint32_t> rampTex(256);
+            for (uint32_t i = 0; i < 256; ++i) rampTex[i] = rt::packRGBA(uint8_t(i), 0, 0, 255);
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 256; td.Height = 1; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            D3D11_SUBRESOURCE_DATA tsd{ rampTex.data(), 256 * 4, 256 * 4 };
+            ComPtr<ID3D11Texture2D> tex2d;
+            PRISMX_ASSERT(SUCCEEDED(device->CreateTexture2D(&td, &tsd, tex2d.Put())));
+            ComPtr<ID3D11ShaderResourceView> srv;
+            PRISMX_ASSERT(SUCCEEDED(device->CreateShaderResourceView(tex2d.Get(), nullptr, srv.Put())));
+            ID3D11ShaderResourceView* srvs[1] = { srv.Get() };
+            ctx->PSSetShaderResources(0, 1, srvs);
+
+            Matrix4x4 proj = MatrixPerspectiveFovLH(rt::math::kHalfPi, 1.0f, 0.5f, 20.0f);
+            D3D11_BUFFER_DESC cbd{ sizeof(proj), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+            D3D11_SUBRESOURCE_DATA csd{ &proj, 0, 0 };
+            ComPtr<ID3D11Buffer> cb;
+            PRISMX_ASSERT(SUCCEEDED(device->CreateBuffer(&cbd, &csd, cb.Put())));
+            ID3D11Buffer* cbs[1] = { cb.Get() };
+            ctx->VSSetConstantBuffers(0, 1, cbs);
+
+            const VertexPositionColorTexture uvVerts[6] = {
+                {-1.0f,  1.0f, 1.0f, 1, 1, 1, 1, 0.0f, 0.0f},
+                { 3.0f,  3.0f, 3.0f, 1, 1, 1, 1, 1.0f, 0.0f},
+                { 3.0f, -3.0f, 3.0f, 1, 1, 1, 1, 1.0f, 1.0f},
+                {-1.0f,  1.0f, 1.0f, 1, 1, 1, 1, 0.0f, 0.0f},
+                { 3.0f, -3.0f, 3.0f, 1, 1, 1, 1, 1.0f, 1.0f},
+                {-1.0f, -1.0f, 1.0f, 1, 1, 1, 1, 0.0f, 1.0f}
+            };
+            auto vbUv = makeVB(uvVerts, sizeof(uvVerts));
+            uint32_t uvStride = sizeof(VertexPositionColorTexture);
+            ID3D11Buffer* vbUvArr[1] = { vbUv.Get() };
+            ctx->ClearRenderTargetView(rtv.Get(), clearBlack);
+            ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+            ctx->IASetVertexBuffers(0, 1, vbUvArr, &uvStride, &offset);
+            ctx->Draw(6, 0);
+
+            void* mappedUv = nullptr;
+            uint32_t pitchUv = 0;
+            PRISMX_ASSERT(SUCCEEDED(dxgiSurface->Map(&mappedUv, &pitchUv)));
+            const uint8_t d3d11CenterR = rt::unpackR(static_cast<const uint32_t*>(mappedUv)[32 * 64 + 32]);
+            PRISMX_ASSERT(std::abs(int(d3d11CenterR) - 64) <= 6); // True 1/w perspective interpolation (~64, NOT affine ~128)
+            dxgiSurface->Unmap();
+        }
+
+        // 3. Direct3D 12 Deferred Command Execution + Live 3D Frame-Graph Pixel Verification
+        {
+            ComPtr<ID3D12Device> dev12;
+            PRISMX_ASSERT(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_ID3D12Device, dev12.PutVoid())));
+            D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            ComPtr<ID3D12CommandQueue> queue;
+            PRISMX_ASSERT(SUCCEEDED(dev12->CreateCommandQueue(&qd, IID_ID3D12CommandQueue, queue.PutVoid())));
+            ComPtr<ID3D12CommandAllocator> alloc;
+            PRISMX_ASSERT(SUCCEEDED(dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_ID3D12CommandAllocator, alloc.PutVoid())));
+            ComPtr<ID3D12GraphicsCommandList> cmdList;
+            PRISMX_ASSERT(SUCCEEDED(dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_ID3D12GraphicsCommandList, cmdList.PutVoid())));
+            ComPtr<ID3D12Fence> fence;
+            PRISMX_ASSERT(SUCCEEDED(dev12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_ID3D12Fence, fence.PutVoid())));
+
+            D3D12_DESCRIPTOR_HEAP_DESC rtvHD{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+            D3D12_DESCRIPTOR_HEAP_DESC dsvHD{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+            ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap;
+            PRISMX_ASSERT(SUCCEEDED(dev12->CreateDescriptorHeap(&rtvHD, IID_ID3D12DescriptorHeap, rtvHeap.PutVoid())));
+            PRISMX_ASSERT(SUCCEEDED(dev12->CreateDescriptorHeap(&dsvHD, IID_ID3D12DescriptorHeap, dsvHeap.PutVoid())));
+
+            auto makeTex = [&](DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags) -> ComPtr<ID3D12Resource> {
+                D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC rd{};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                rd.Width = 64; rd.Height = 64; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+                rd.Format = fmt; rd.SampleDesc = {1, 0}; rd.Flags = flags;
+                ComPtr<ID3D12Resource> r;
+                PRISMX_ASSERT(SUCCEEDED(dev12->CreateCommittedResource(&hp, 0, &rd, D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_ID3D12Resource, r.PutVoid())));
+                return r;
+            };
+            auto rtBgra = makeTex(DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            auto rtRgba = makeTex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            auto dsTex  = makeTex(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+
+            const size_t inc = Prism3D12DescriptorHeapImpl::GetDescriptorIncrementSize();
+            D3D12_CPU_DESCRIPTOR_HANDLE hRtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+            D3D12_CPU_DESCRIPTOR_HANDLE hRtv1{ hRtv0.ptr + inc };
+            D3D12_CPU_DESCRIPTOR_HANDLE hDsv0 = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+            dev12->CreateRenderTargetView(rtBgra.Get(), nullptr, hRtv0);
+            dev12->CreateRenderTargetView(rtRgba.Get(), nullptr, hRtv1);
+            dev12->CreateDepthStencilView(dsTex.Get(), nullptr, hDsv0);
+
+            const float clearCol[4] = { 0.2f, 0.6f, 0.8f, 1.0f }; // R=51, G=153, B=204, A=255
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = { rtBgra.Get(), 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET };
+            cmdList->ResourceBarrier(1, &b);
+            cmdList->ClearRenderTargetView(hRtv0, clearCol, 0, nullptr);
+            cmdList->ClearRenderTargetView(hRtv1, clearCol, 0, nullptr);
+            cmdList->ClearDepthStencilView(hDsv0, 1, 0.35f, 0, 0, nullptr);
+            PRISMX_ASSERT(SUCCEEDED(cmdList->Close()));
+
+            // Deferred execution guarantee: pixels remain zero prior to ExecuteCommandLists
+            void* pBgra = nullptr; void* pRgba = nullptr; void* pDsv = nullptr;
+            rtBgra->Map(0, nullptr, &pBgra);
+            PRISMX_ASSERT(static_cast<const uint32_t*>(pBgra)[0] == 0u);
+            rtBgra->Unmap(0, nullptr);
+
+            ID3D12CommandList* lists[1] = { cmdList.Get() };
+            queue->ExecuteCommandLists(1, lists);
+            PRISMX_ASSERT(SUCCEEDED(queue->Signal(fence.Get(), 7)));
+            PRISMX_ASSERT(fence->GetCompletedValue() == 7);
+
+            rtBgra->Map(0, nullptr, &pBgra);
+            rtRgba->Map(0, nullptr, &pRgba);
+            dsTex->Map(0, nullptr, &pDsv);
+            const auto* bgraPx = static_cast<const uint32_t*>(pBgra);
+            const auto* rgbaPx = static_cast<const uint32_t*>(pRgba);
+            const auto* dsvPx  = static_cast<const float*>(pDsv);
+            for (size_t i = 0; i < 64 * 64; ++i) {
+                PRISMX_ASSERT(bgraPx[i] == 0xFF3399CCu);
+                PRISMX_ASSERT(rgbaPx[i] == 0xFFCC9933u);
+                PRISMX_ASSERT(std::abs(dsvPx[i] - 0.35f) < 1e-6f);
+            }
+            rtBgra->Unmap(0, nullptr);
+            rtRgba->Unmap(0, nullptr);
+            dsTex->Unmap(0, nullptr);
+
+            // Live 3D Crystal Frame-Graph real rendered pixel verification
+            std::vector<uint32_t> crystalFb(128 * 128, 0u);
+            PrismXFrameGraphPassMetrics fgMetrics{};
+            PRISMX_ASSERT(SUCCEEDED(PrismXLive3DSceneEngine::RenderCrystalPrismSceneToLinearFramebuffer(
+                crystalFb.data(), 128, 128, 0.65f, &fgMetrics)));
+            PRISMX_ASSERT(fgMetrics.LitCrystalPixelsRendered > 400);
+            PRISMX_ASSERT(fgMetrics.ReflectionPixelsRendered > 100);
+            PRISMX_ASSERT(fgMetrics.CenterCrystalPixelBGRA != 0u);
+            PRISMX_ASSERT(fgMetrics.CenterCrystalPixelBGRA != crystalFb[0]);
+        }
+
+        // 4. Canvas2D: Real Gradient Ramp, Alpha-Blended Rounded Rect & Pixel Readback
+        {
+            ComPtr<canvas2d::Canvas2D> canvas;
+            canvas.Attach(new canvas2d::Canvas2D(64, 64));
+            canvas->GetSurface()->Clear(canvas2d::CanvasColor(0.1f, 0.1f, 0.15f, 1.0f));
+
+            ComPtr<canvas2d::LinearGradientBrush> grad;
+            grad.Attach(new canvas2d::LinearGradientBrush(
+                { 0.0f, 0.0f }, { 64.0f, 0.0f },
+                { { 0.0f, canvas2d::CanvasColor::Red() }, { 1.0f, canvas2d::CanvasColor::Blue() } }));
+            canvas->SetFillBrush(grad.Get());
+            canvas->FillRect(0.0f, 0.0f, 64.0f, 64.0f);
+
+            const auto pxLeft  = canvas->GetSurface()->GetPixel(8, 32);
+            const auto pxMid   = canvas->GetSurface()->GetPixel(32, 32);
+            const auto pxRight = canvas->GetSurface()->GetPixel(56, 32);
+            PRISMX_ASSERT(pxLeft.r > 0.80f && pxLeft.b < 0.20f);
+            PRISMX_ASSERT(pxMid.r  > 0.40f && pxMid.b  > 0.40f);
+            PRISMX_ASSERT(pxRight.b > 0.80f && pxRight.r < 0.20f);
+            PRISMX_ASSERT(pxLeft.r > pxMid.r && pxMid.r > pxRight.r);
+            PRISMX_ASSERT(pxLeft.b < pxMid.b && pxMid.b < pxRight.b);
+
+            // Overlay semi-transparent green rounded rect and verify blended interior vs carved corner
+            canvas->SetFillColor(canvas2d::CanvasColor(0.0f, 1.0f, 0.0f, 0.5f));
+            canvas->BeginPath();
+            canvas->RoundRect(16.0f, 16.0f, 32.0f, 32.0f, 8.0f);
+            canvas->Fill();
+
+            const auto blendedInterior = canvas->GetSurface()->GetPixel(26, 32);
+            const auto blendedCenter   = canvas->GetSurface()->GetPixel(32, 32);
+            const auto outsideCorner   = canvas->GetSurface()->GetPixel(17, 17);
+            PRISMX_ASSERT(blendedInterior.g > 0.45f && blendedInterior.r > 0.25f && blendedInterior.b > 0.18f);
+            PRISMX_ASSERT(blendedCenter.g   > 0.40f && blendedCenter.r   > 0.20f && blendedCenter.b   > 0.20f);
+            PRISMX_ASSERT(outsideCorner.g   < 0.05f);
+        }
+    PRISMX_PASS()
+    return 0;
+}
+
 int main() {
     try {
         std::cout << "========================================================\n";
@@ -18345,9 +18929,11 @@ int main() {
     if (Test_PrismX_Official_DirectComposition_RigidBody_Architecture() != 0) return 1;
     if (Test_Audit_Hardening_Regressions() != 0) return 1;
     if (Test_PrismX_Freestanding_RT() != 0) return 1;
+    if (Test_PrismX_SIMD_Parity() != 0) return 1;
+    if (Test_PrismX_Pixel_Verification() != 0) return 1;
 
     std::cout << "========================================================\n";
-    std::cout << " ALL PRISMX GRAPHICS SUBSYSTEM TESTS PASSED! (184/184)  \n";
+    std::cout << " ALL PRISMX GRAPHICS SUBSYSTEM TESTS PASSED! (186/186)  \n";
     std::cout << "========================================================\n";
     return 0;
     } catch (const std::exception& e) {
