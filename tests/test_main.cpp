@@ -18739,6 +18739,530 @@ int Test_PrismX_Pixel_Verification() {
     return 0;
 }
 
+int Test_PrismX_Mica_And_Raster_EdgeCases() {
+    PRISMX_TEST("Test_PrismX_Mica_And_Raster_EdgeCases")
+        namespace rt = prismx::rt;
+
+        auto crc32Buf = [](const void* data, size_t bytes) noexcept -> uint32_t {
+            const auto* p = static_cast<const uint8_t*>(data);
+            uint32_t crc = 0xFFFFFFFFu;
+            for (size_t i = 0; i < bytes; ++i) {
+                crc ^= static_cast<uint32_t>(p[i]);
+                for (int b = 0; b < 8; ++b) {
+                    crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+                }
+            }
+            return ~crc;
+        };
+
+        auto seedMicaSurface = [](std::vector<uint32_t>& padded, size_t guardWords,
+                                  uint32_t w, uint32_t h, uint32_t pitch, int dstMode) {
+            constexpr uint32_t kGuard = 0xDEADBEEFu;
+            padded.assign(guardWords * 2 + static_cast<size_t>(h) * pitch, kGuard);
+            uint32_t* base = padded.data() + guardWords;
+            for (uint32_t y = 0; y < h; ++y) {
+                uint32_t* row = base + static_cast<size_t>(y) * pitch;
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint8_t r = static_cast<uint8_t>((x * 41u + y * 19u + 3u) & 0xFFu);
+                    const uint8_t g = static_cast<uint8_t>((x * 17u + y * 59u + 11u) & 0xFFu);
+                    const uint8_t b = static_cast<uint8_t>((x * 73u + y * 31u + 23u) & 0xFFu);
+                    uint8_t a = 255u;
+                    if (dstMode == 1) {
+                        a = 0u;
+                    } else if (dstMode == 2) {
+                        constexpr uint8_t kSemi[6] = { 1u, 63u, 127u, 128u, 191u, 254u };
+                        a = kSemi[(x + y * 3u) % 6u];
+                    } else if (dstMode == 3) {
+                        constexpr uint8_t kMix[16] = {
+                            255u, 255u, 255u, 255u,
+                              0u,   0u,   0u,   0u,
+                            255u, 255u, 255u, 254u,
+                              0u, 128u, 255u,   1u
+                        };
+                        a = kMix[(x + y) & 15u];
+                    }
+                    row[x] = rt::packBGRA(b, g, r, a);
+                }
+            }
+        };
+
+        auto applyMicaPureScalarRef = [](const rt::Surface32& surface,
+                                         const rt::RectI& region,
+                                         const rt::MicaBackdropParams& params,
+                                         uint32_t* scratch, size_t scratchCap) {
+            rt::MicaBackdropParams blurOnly = params;
+            blurOnly.tintBGRA = 0u;
+            blurOnly.luminosityOpacity = 0u;
+            blurOnly.tintMode = rt::AlphaMode::Straight;
+            rt::applyMicaBackdropBlur(surface, region, blurOnly, scratch, scratchCap);
+
+            const rt::RectI r = region.intersect(surface.bounds());
+            if (r.isEmpty()) return;
+
+            const uint32_t tintA = rt::unpackA(params.tintBGRA);
+            const bool applyLuma = params.luminosityOpacity > 0u;
+            const bool applyTint = (tintA > 0u) || (params.tintMode == rt::AlphaMode::Premultiplied && params.tintBGRA != 0u);
+            if (!applyLuma && !applyTint) return;
+
+            const uint32_t x0 = static_cast<uint32_t>(r.x);
+            const uint32_t y0 = static_cast<uint32_t>(r.y);
+            const uint32_t rw = static_cast<uint32_t>(r.w);
+            const uint32_t rh = static_cast<uint32_t>(r.h);
+            const uint32_t tintLuma =
+                (77u * rt::unpackR(params.tintBGRA) + 150u * rt::unpackG(params.tintBGRA) + 29u * rt::unpackB(params.tintBGRA)) >> 8;
+            const uint32_t lumaOp = params.luminosityOpacity;
+            const uint32_t invLumaOp = 255u - lumaOp;
+
+            for (uint32_t y = 0u; y < rh; ++y) {
+                uint32_t* row = surface.rowPtr(y0 + y) + x0;
+                for (uint32_t x = 0u; x < rw; ++x) {
+                    uint32_t px = row[x];
+                    if (applyLuma) {
+                        const uint32_t b   = rt::div255(static_cast<uint32_t>(rt::unpackB(px)) * invLumaOp + tintLuma * lumaOp);
+                        const uint32_t g   = rt::div255(static_cast<uint32_t>(rt::unpackG(px)) * invLumaOp + tintLuma * lumaOp);
+                        const uint32_t rCh = rt::div255(static_cast<uint32_t>(rt::unpackR(px)) * invLumaOp + tintLuma * lumaOp);
+                        px = rt::packBGRA(static_cast<uint8_t>(b),
+                                          static_cast<uint8_t>(g),
+                                          static_cast<uint8_t>(rCh),
+                                          rt::unpackA(px));
+                    }
+                    if (applyTint) {
+                        px = rt::blendSrcOver(px, params.tintBGRA, params.tintMode);
+                    }
+                    row[x] = px;
+                }
+            }
+        };
+
+        // --------------------------------------------------------------------
+        // 1. Bit-Exact SSE2 vs Scalar Equality for applyMicaBackdropBlur across
+        //    ALL combinations:
+        //      (a) applyLuma=false, applyTint=true  (Straight & Premultiplied)
+        //      (b) applyLuma=true,  applyTint=false (all 255 lumaOp levels + alpha preservation)
+        //      (c) applyLuma=true,  applyTint=true  (all 256 lumaOp/tintA levels, Straight & Premul)
+        //    across non-multiple-of-4 widths, unaligned X offsets, clipped edges,
+        //    all 4 destination alpha layouts, and padded guard sentinels.
+        // --------------------------------------------------------------------
+        {
+            constexpr uint32_t kW = 31u, kH = 19u, kPitch = 37u;
+            constexpr size_t kGuard = 32u;
+            constexpr uint32_t kGuardVal = 0xDEADBEEFu;
+            std::vector<uint32_t> simdPadded, scalarPadded;
+            std::vector<uint32_t> scratchA(kPitch, 0u), scratchB(kPitch, 0u);
+
+            auto verifyMicaCase = [&](const rt::RectI& region, const rt::MicaBackdropParams& params, int dstMode, bool expectAlphaPreserved) {
+                seedMicaSurface(simdPadded, kGuard, kW, kH, kPitch, dstMode);
+                scalarPadded = simdPadded;
+                rt::Surface32 sSimd{ simdPadded.data() + kGuard, kW, kH, kPitch };
+                rt::Surface32 sScalar{ scalarPadded.data() + kGuard, kW, kH, kPitch };
+
+                std::vector<uint8_t> origAlphas;
+                if (expectAlphaPreserved) {
+                    origAlphas.resize(static_cast<size_t>(kW) * kH);
+                    for (uint32_t y = 0; y < kH; ++y) {
+                        for (uint32_t x = 0; x < kW; ++x) {
+                            origAlphas[static_cast<size_t>(y) * kW + x] = rt::unpackA(sSimd.getPixel(int32_t(x), int32_t(y)));
+                        }
+                    }
+                }
+
+                rt::applyMicaBackdropBlur(sSimd, region, params, scratchA.data(), scratchA.size());
+                applyMicaPureScalarRef(sScalar, region, params, scratchB.data(), scratchB.size());
+
+                PRISMX_ASSERT(simdPadded == scalarPadded);
+                PRISMX_ASSERT(crc32Buf(simdPadded.data(), simdPadded.size() * sizeof(uint32_t)) ==
+                              crc32Buf(scalarPadded.data(), scalarPadded.size() * sizeof(uint32_t)));
+
+                // Verify guard sentinels before, after, and in stride padding
+                for (size_t i = 0; i < kGuard; ++i) {
+                    PRISMX_ASSERT(simdPadded[i] == kGuardVal);
+                    PRISMX_ASSERT(simdPadded[kGuard + static_cast<size_t>(kH) * kPitch + i] == kGuardVal);
+                }
+                for (uint32_t y = 0; y < kH; ++y) {
+                    const uint32_t* row = sSimd.rowPtr(y);
+                    for (uint32_t x = kW; x < kPitch; ++x) {
+                        PRISMX_ASSERT(row[x] == kGuardVal);
+                    }
+                }
+                if (expectAlphaPreserved && params.blurPasses == 0u) {
+                    for (uint32_t y = 0; y < kH; ++y) {
+                        for (uint32_t x = 0; x < kW; ++x) {
+                            PRISMX_ASSERT(rt::unpackA(sSimd.getPixel(int32_t(x), int32_t(y))) ==
+                                          origAlphas[static_cast<size_t>(y) * kW + x]);
+                        }
+                    }
+                }
+            };
+
+            // Explicit non-multiple-of-4 widths, unaligned X offsets, and clipped rect edges
+            const rt::RectI geomRects[] = {
+                {  0,  0,  1,  5 }, // width 1, aligned
+                {  1,  1,  3,  6 }, // width 3, unaligned X=1
+                {  2,  2,  5,  7 }, // width 5, unaligned X=2
+                {  3,  3,  7,  8 }, // width 7, unaligned X=3
+                {  5,  2, 13,  9 }, // width 13, unaligned X=5
+                {  1,  4, 29, 11 }, // width 29, unaligned X=1
+                { -5, -3, 18, 12 }, // top-left clipped edge
+                { 19, 11, 25, 20 }, // bottom-right clipped edge
+                { -4, -2, 45, 30 }, // full 4-side clipped overhang
+                { 50, 50, 10, 10 }  // completely outside surface
+            };
+
+            for (int dstMode = 0; dstMode < 4; ++dstMode) {
+                for (size_t gi = 0; gi < sizeof(geomRects) / sizeof(geomRects[0]); ++gi) {
+                    const rt::RectI& rc = geomRects[gi];
+                    const uint32_t blurR = (gi % 3 == 0) ? 2u : 0u;
+                    const uint32_t blurP = (gi % 3 == 0) ? 1u : 0u;
+
+                    // (a) applyLuma=false, applyTint=true (Straight & Premultiplied)
+                    verifyMicaCase(rc, { blurR, blurP, rt::packBGRA(48, 96, 176, 129), 0u, rt::AlphaMode::Straight }, dstMode, false);
+                    verifyMicaCase(rc, { blurR, blurP, rt::premultiplyBGRA(rt::packBGRA(210, 130, 70, 173)), 0u, rt::AlphaMode::Premultiplied }, dstMode, false);
+                    verifyMicaCase(rc, { blurR, blurP, rt::packBGRA(60, 40, 20, 0), 0u, rt::AlphaMode::Premultiplied }, dstMode, false);
+                    verifyMicaCase(rc, { blurR, blurP, rt::packBGRA(15, 25, 35, 255), 0u, rt::AlphaMode::Straight }, dstMode, false);
+
+                    // (b) applyLuma=true, applyTint=false (Straight tintA=0, alpha must be preserved when blurP==0)
+                    verifyMicaCase(rc, { blurR, blurP, rt::packBGRA(180, 200, 220, 0), 117u, rt::AlphaMode::Straight }, dstMode, true);
+                    verifyMicaCase(rc, { blurR, blurP, rt::packBGRA(12, 24, 36, 0), 255u, rt::AlphaMode::Straight }, dstMode, true);
+
+                    // (c) applyLuma=true, applyTint=true (Straight & Premultiplied, semi + opaque + emissive + saturating)
+                    verifyMicaCase(rc, { blurR, blurP, rt::packBGRA(64, 128, 192, 137), 91u, rt::AlphaMode::Straight }, dstMode, false);
+                    verifyMicaCase(rc, { blurR, blurP, rt::premultiplyBGRA(rt::packBGRA(220, 160, 90, 181)), 149u, rt::AlphaMode::Premultiplied }, dstMode, false);
+                    verifyMicaCase(rc, { blurR, blurP, rt::packBGRA(250, 210, 190, 111), 203u, rt::AlphaMode::Premultiplied }, dstMode, false);
+                    verifyMicaCase(rc, { blurR, blurP, rt::packBGRA(30, 50, 70, 0), 77u, rt::AlphaMode::Premultiplied }, dstMode, false);
+                    verifyMicaCase(rc, { blurR, blurP, rt::packBGRA(88, 99, 111, 255), 160u, rt::AlphaMode::Straight }, dstMode, false);
+                }
+            }
+
+            // Exhaustive sweep over ALL 256 luminosityOpacity & tintA levels (0..255)
+            for (int dstMode = 0; dstMode < 4; ++dstMode) {
+                for (uint32_t lvl = 0u; lvl <= 255u; ++lvl) {
+                    const uint8_t lumaOp = static_cast<uint8_t>(lvl);
+                    const uint8_t tintA  = static_cast<uint8_t>((lvl * 37u + 13u) & 0xFFu);
+                    const uint8_t tR = static_cast<uint8_t>((lvl * 5u + 17u) & 0xFFu);
+                    const uint8_t tG = static_cast<uint8_t>((lvl * 11u + 67u) & 0xFFu);
+                    const uint8_t tB = static_cast<uint8_t>((lvl * 23u + 149u) & 0xFFu);
+                    const rt::RectI rc{
+                        static_cast<int32_t>((lvl % 5u) - 1u),
+                        static_cast<int32_t>((lvl % 3u) - 1u),
+                        static_cast<int32_t>(1u + (lvl % 31u)),
+                        5
+                    };
+
+                    // (b) Luma-only across all 0..255
+                    verifyMicaCase(rc, { 0u, 0u, rt::packBGRA(tB, tG, tR, 0u), lumaOp, rt::AlphaMode::Straight }, dstMode, true);
+                    // (c) Fused Luma+Tint Straight across all 0..255
+                    verifyMicaCase(rc, { 0u, 0u, rt::packBGRA(tB, tG, tR, tintA), lumaOp, rt::AlphaMode::Straight }, dstMode, false);
+                    // (c) Fused Luma+Tint Premultiplied across all 0..255
+                    const uint32_t premulTint = (lvl % 11u == 0u)
+                        ? rt::packBGRA(245u, 200u, 175u, tintA)
+                        : rt::premultiplyBGRA(rt::packBGRA(tB, tG, tR, tintA));
+                    verifyMicaCase(rc, { 0u, 0u, premulTint, lumaOp, rt::AlphaMode::Premultiplied }, dstMode, false);
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // 2. 3D Software Rasterizer Edge-Case Hardening Stress
+        //    (drawTriangle3D & drawMeshIndexed under ASan + UBSan)
+        // --------------------------------------------------------------------
+        {
+            constexpr uint32_t kW = 64u, kH = 64u, kPitch = 71u;
+            constexpr size_t kGuard = 64u;
+            constexpr uint32_t kColorGuard = 0xCAFEBABEu;
+            constexpr float kDepthGuard = -777.0f;
+            const uint32_t kClearBg = rt::packRGBA(8, 12, 16, 255);
+
+            std::vector<uint32_t> colorPadded(kGuard * 2 + static_cast<size_t>(kH) * kPitch, kColorGuard);
+            std::vector<float> depthPadded(kGuard * 2 + static_cast<size_t>(kH) * kPitch, kDepthGuard);
+            rt::Surface32 target{ colorPadded.data() + kGuard, kW, kH, kPitch };
+            float* depthPtr = depthPadded.data() + kGuard;
+
+            uint32_t checker[16]{};
+            for (uint32_t i = 0; i < 16u; ++i) {
+                checker[i] = ((i ^ (i >> 2)) & 1u) ? rt::packRGBA(230, 180, 120, 255) : rt::packRGBA(40, 80, 140, 255);
+            }
+            rt::TextureView texRepeat{ checker, 4, 4, 4, rt::TextureFilter::Bilinear, rt::TextureWrap::Repeat };
+            rt::TextureView texClamp{ checker, 4, 4, 4, rt::TextureFilter::Nearest, rt::TextureWrap::Clamp };
+
+            auto resetBuffers = [&]() {
+                std::fill(colorPadded.begin(), colorPadded.end(), kColorGuard);
+                std::fill(depthPadded.begin(), depthPadded.end(), kDepthGuard);
+                target.clear(kClearBg);
+                rt::clearDepthBuffer(depthPtr, kW, kH, kPitch, 1.0f);
+            };
+
+            auto verifyInvariants = [&]() {
+                for (size_t i = 0; i < kGuard; ++i) {
+                    PRISMX_ASSERT(colorPadded[i] == kColorGuard);
+                    PRISMX_ASSERT(colorPadded[kGuard + static_cast<size_t>(kH) * kPitch + i] == kColorGuard);
+                    PRISMX_ASSERT(depthPadded[i] == kDepthGuard);
+                    PRISMX_ASSERT(depthPadded[kGuard + static_cast<size_t>(kH) * kPitch + i] == kDepthGuard);
+                }
+                for (uint32_t y = 0; y < kH; ++y) {
+                    const uint32_t* cRow = target.rowPtr(y);
+                    const float* dRow = depthPtr + static_cast<size_t>(y) * kPitch;
+                    for (uint32_t x = 0; x < kW; ++x) {
+                        PRISMX_ASSERT(std::isfinite(dRow[x]));
+                        PRISMX_ASSERT(dRow[x] >= 0.0f && dRow[x] <= 1.0f);
+                    }
+                    for (uint32_t x = kW; x < kPitch; ++x) {
+                        PRISMX_ASSERT(cRow[x] == kColorGuard);
+                        PRISMX_ASSERT(dRow[x] == kDepthGuard);
+                    }
+                }
+            };
+
+            auto verifyUntouched = [&]() {
+                verifyInvariants();
+                for (uint32_t y = 0; y < kH; ++y) {
+                    const uint32_t* cRow = target.rowPtr(y);
+                    const float* dRow = depthPtr + static_cast<size_t>(y) * kPitch;
+                    for (uint32_t x = 0; x < kW; ++x) {
+                        PRISMX_ASSERT(cRow[x] == kClearBg);
+                        PRISMX_ASSERT(dRow[x] == 1.0f);
+                    }
+                }
+            };
+
+            rt::RenderState3D state{};
+            state.view = rt::Mat4f::lookAt({ 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f });
+            state.projection = rt::Mat4f::perspective(rt::math::kHalfPi, 1.0f, 0.5f, 20.0f);
+            state.texture = &texRepeat;
+            state.light.enabled = true;
+            state.light.specularStrength = 0.5f;
+
+            // 2a. All vertices behind camera (w < 0) and on w == 0 plane
+            resetBuffers();
+            {
+                const rt::Vertex3D behindAll[3] = {
+                    { { -1.0f,  1.0f, -5.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 0, 0 } },
+                    { {  1.0f,  1.0f, -5.0f }, { 0, 0, -1 }, { 1, 0 }, { 0, 1, 0 } },
+                    { {  0.0f, -1.0f, -2.0f }, { 0, 0, -1 }, { 0.5f, 1 }, { 0, 0, 1 } }
+                };
+                const auto s1 = rt::drawTriangle3D(target, depthPtr, behindAll[0], behindAll[1], behindAll[2], state, kPitch);
+                PRISMX_ASSERT(s1.trianglesSubmitted == 1u && s1.trianglesCulled == 1u && s1.pixelsShaded == 0u);
+
+                const rt::Vertex3D zeroW[3] = {
+                    { { -1.0f,  1.0f, 0.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  1.0f,  1.0f, 0.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { {  0.0f, -1.0f, 0.0f }, { 0, 0, -1 }, { 0.5f, 1 }, { 1, 1, 1 } }
+                };
+                const auto s2 = rt::drawTriangle3D(target, depthPtr, zeroW[0], zeroW[1], zeroW[2], state, kPitch);
+                PRISMX_ASSERT(s2.trianglesSubmitted == 1u && s2.trianglesCulled == 1u && s2.pixelsShaded == 0u);
+                verifyUntouched();
+            }
+
+            // 2b. Partially behind camera: 1 behind, 2 behind, 1 at w == 0, and extreme w = -1e20
+            {
+                resetBuffers();
+                const auto s1 = rt::drawTriangle3D(
+                    target, depthPtr,
+                    { {  0.0f,  0.5f, -2.0f }, { 0, 0, -1 }, { 0.5f, 0.0f }, { 1, 0.5f, 0.2f } },
+                    { {  2.0f, -1.5f,  4.0f }, { 0, 0, -1 }, { 1.0f, 1.0f }, { 0.2f, 1, 0.5f } },
+                    { { -2.0f, -1.5f,  4.0f }, { 0, 0, -1 }, { 0.0f, 1.0f }, { 0.2f, 0.5f, 1 } },
+                    state, kPitch);
+                PRISMX_ASSERT(s1.trianglesClipped == 1u && s1.pixelsShaded > 20u);
+                verifyInvariants();
+
+                resetBuffers();
+                const auto s2 = rt::drawTriangle3D(
+                    target, depthPtr,
+                    { { -2.0f, -1.0f, -3.0f }, { 0, 0, -1 }, { 0.0f, 0.0f }, { 1, 1, 1 } },
+                    { {  2.0f, -1.0f, -0.1f }, { 0, 0, -1 }, { 1.0f, 0.0f }, { 1, 1, 1 } },
+                    { {  0.0f,  1.5f,  4.0f }, { 0, 0, -1 }, { 0.5f, 1.0f }, { 1, 1, 1 } },
+                    state, kPitch);
+                PRISMX_ASSERT(s2.trianglesClipped == 1u && s2.pixelsShaded > 0u);
+                verifyInvariants();
+
+                resetBuffers();
+                // Vertex 0 at w == 0 (z = 0) above eye origin: non-edge-on, must clip and shade
+                const auto s3 = rt::drawTriangle3D(
+                    target, depthPtr,
+                    { {  0.0f,  1.0f,  0.0f }, { 0, 0, -1 }, { 0.5f, 0.0f }, { 1, 1, 1 } },
+                    { {  2.0f, -2.0f,  4.0f }, { 0, 0, -1 }, { 1.0f, 1.0f }, { 1, 1, 1 } },
+                    { { -2.0f, -2.0f,  4.0f }, { 0, 0, -1 }, { 0.0f, 1.0f }, { 1, 1, 1 } },
+                    state, kPitch);
+                PRISMX_ASSERT(s3.trianglesClipped == 1u && s3.pixelsShaded > 0u);
+                verifyInvariants();
+
+                resetBuffers();
+                // Vertex 0 exactly at eye origin (0,0,0): edge-on plane projects to zero area
+                const auto s3EdgeOn = rt::drawTriangle3D(
+                    target, depthPtr,
+                    { {  0.0f,  0.0f,  0.0f }, { 0, 0, -1 }, { 0.5f, 0.0f }, { 1, 1, 1 } },
+                    { {  2.0f, -2.0f,  4.0f }, { 0, 0, -1 }, { 1.0f, 1.0f }, { 1, 1, 1 } },
+                    { { -2.0f, -2.0f,  4.0f }, { 0, 0, -1 }, { 0.0f, 1.0f }, { 1, 1, 1 } },
+                    state, kPitch);
+                PRISMX_ASSERT(s3EdgeOn.trianglesClipped == 1u && s3EdgeOn.pixelsShaded == 0u);
+                verifyUntouched();
+
+                resetBuffers();
+                const auto s4 = rt::drawTriangle3D(
+                    target, depthPtr,
+                    { {  1e20f,  1e20f, -1e20f }, { 0, 0, -1 }, { 0.0f, 0.0f }, { 1, 1, 1 } },
+                    { {  1.5f,  -1.5f,   3.0f  }, { 0, 0, -1 }, { 1.0f, 1.0f }, { 1, 1, 1 } },
+                    { { -1.5f,  -1.5f,   3.0f  }, { 0, 0, -1 }, { 0.0f, 1.0f }, { 1, 1, 1 } },
+                    state, kPitch);
+                PRISMX_ASSERT(s4.trianglesSubmitted == 1u);
+                verifyInvariants();
+            }
+
+            // 2c. Degenerate, collapsed, collinear, and micro-sliver triangles
+            resetBuffers();
+            {
+                const rt::Vertex3D degVerts[] = {
+                    // Identical point
+                    { { 0.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { { 0.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { { 0.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    // Collapsed edge
+                    { { -1.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  1.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { {  1.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    // Collinear diagonal
+                    { { -1.0f, -1.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  0.0f,  0.0f, 3.0f }, { 0, 0, -1 }, { 0.5f, 0.5f }, { 1, 1, 1 } },
+                    { {  1.0f,  1.0f, 3.0f }, { 0, 0, -1 }, { 1, 1 }, { 1, 1, 1 } },
+                    // Sub-epsilon sliver
+                    { { -0.5f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  0.5f, 0.0f, 3.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { {  0.0f, 1e-10f, 3.0f }, { 0, 0, -1 }, { 0.5f, 0 }, { 1, 1, 1 } }
+                };
+                const uint32_t degIdx[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+                const auto sd = rt::drawMeshIndexed(target, depthPtr, degVerts, 12, degIdx, 12, state, kPitch);
+                PRISMX_ASSERT(sd.trianglesSubmitted == 4u && sd.trianglesCulled == 4u && sd.pixelsShaded == 0u);
+                verifyUntouched();
+            }
+
+            // 2d. Completely off-screen triangles (all 6 frustum outsides)
+            resetBuffers();
+            {
+                const rt::Vertex3D offVerts[] = {
+                    // Far left
+                    { { -500.0f,  1.0f, 5.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { { -400.0f,  1.0f, 5.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { { -450.0f, -1.0f, 5.0f }, { 0, 0, -1 }, { 0.5f, 1 }, { 1, 1, 1 } },
+                    // Far right
+                    { {  400.0f,  1.0f, 5.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  500.0f,  1.0f, 5.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { {  450.0f, -1.0f, 5.0f }, { 0, 0, -1 }, { 0.5f, 1 }, { 1, 1, 1 } },
+                    // Far above
+                    { { -1.0f,  500.0f, 5.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  1.0f,  500.0f, 5.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { {  0.0f,  400.0f, 5.0f }, { 0, 0, -1 }, { 0.5f, 1 }, { 1, 1, 1 } },
+                    // Far below
+                    { { -1.0f, -400.0f, 5.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  1.0f, -400.0f, 5.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { {  0.0f, -500.0f, 5.0f }, { 0, 0, -1 }, { 0.5f, 1 }, { 1, 1, 1 } },
+                    // Beyond far plane (farZ = 20)
+                    { { -2.0f,  2.0f, 100.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  2.0f,  2.0f, 100.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { {  0.0f, -2.0f, 100.0f }, { 0, 0, -1 }, { 0.5f, 1 }, { 1, 1, 1 } }
+                };
+                const uint32_t offIdx[15] = { 0,1,2, 3,4,5, 6,7,8, 9,10,11, 12,13,14 };
+                const auto so = rt::drawMeshIndexed(target, depthPtr, offVerts, 15, offIdx, 15, state, kPitch);
+                PRISMX_ASSERT(so.trianglesSubmitted == 5u && so.trianglesCulled == 5u && so.pixelsShaded == 0u);
+                verifyUntouched();
+            }
+
+            // 2e. Partially clipped giant multi-plane triangle + oversized viewport + strict scissor containment
+            resetBuffers();
+            {
+                const rt::RectI bigVp{ -64, -64, 192, 192 };
+                const rt::RectI strictScissor{ 11, 13, 23, 19 };
+                rt::RenderState3D scState = state;
+                scState.viewport = &bigVp;
+                scState.scissor = &strictScissor;
+                const auto ss = rt::drawTriangle3D(
+                    target, depthPtr,
+                    { {   0.0f,  50.0f, -2.0f }, { 0, 0, -1 }, { 0.5f, 0.0f }, { 0.9f, 0.3f, 0.1f } },
+                    { {  60.0f, -40.0f, 35.0f }, { 0, 0, -1 }, { 1.0f, 1.0f }, { 0.1f, 0.9f, 0.3f } },
+                    { { -60.0f, -40.0f, 35.0f }, { 0, 0, -1 }, { 0.0f, 1.0f }, { 0.1f, 0.3f, 0.9f } },
+                    scState, kPitch);
+                PRISMX_ASSERT(ss.trianglesClipped == 1u && ss.pixelsShaded > 0u);
+                verifyInvariants();
+
+                // Every pixel strictly outside strictScissor must remain untouched
+                for (uint32_t y = 0; y < kH; ++y) {
+                    for (uint32_t x = 0; x < kW; ++x) {
+                        const bool inside = (int32_t(x) >= strictScissor.x && int32_t(x) < strictScissor.x + strictScissor.w &&
+                                             int32_t(y) >= strictScissor.y && int32_t(y) < strictScissor.y + strictScissor.h);
+                        if (!inside) {
+                            PRISMX_ASSERT(target.getPixel(int32_t(x), int32_t(y)) == kClearBg);
+                            PRISMX_ASSERT(depthPtr[static_cast<size_t>(y) * kPitch + x] == 1.0f);
+                        }
+                    }
+                }
+            }
+
+            // 2f. Huge coordinates (1e30..3e38), NaN/Inf attributes, & invalid indices under UBSan
+            resetBuffers();
+            {
+                const float qNaN = std::numeric_limits<float>::quiet_NaN();
+                const float pInf = std::numeric_limits<float>::infinity();
+                const float nInf = -std::numeric_limits<float>::infinity();
+
+                const rt::Vertex3D stressVerts[] = {
+                    // Huge coordinates spanning across near plane (tests overflow-safe double clip & lerp)
+                    { { -3e37f, -3e37f, -3e37f }, { 1e25f, 1e25f, -1e25f }, { 1e20f, -1e20f }, { 2.0f, -1.0f, 0.5f } },
+                    { {  3e37f,  3e37f,  3e37f }, { 1e25f, 0.0f,   0.0f  }, { 0.0f,   1e20f }, { 0.5f,  2.0f, 0.5f } },
+                    { {  0.0f,  -2.0f,   3.0f  }, { 0.0f,  0.0f,  -1.0f  }, { 0.5f,   0.5f  }, { 1.0f,  1.0f, 1.0f } },
+                    // Valid positions with NaN/Inf color, normal, and UV (tests NaN-safe floatToU8/normalized/sampleTexture)
+                    { { -1.5f,  1.5f, 3.0f }, { qNaN, pInf, nInf }, { qNaN, pInf }, { qNaN, pInf, nInf } },
+                    { {  1.5f,  1.5f, 3.0f }, { 0.0f, 0.0f, 0.0f }, { nInf, qNaN }, { pInf, nInf, qNaN } },
+                    { {  0.0f, -1.5f, 3.0f }, { 1e30f, 1e30f, 1e30f }, { 1e35f, -1e35f }, { -5.0f, 1e30f, qNaN } },
+                    // NaN / Inf positions (must be cleanly culled)
+                    { { qNaN, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { { pInf, 1.0f, 3.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { { nInf,-1.0f, 3.0f }, { 0, 0, -1 }, { 0, 1 }, { 1, 1, 1 } }
+                };
+                const uint32_t stressIdx[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 999, 1000, 1001 };
+
+                // Test with both Repeat+Bilinear and Clamp+Nearest + alphaBlend + NaN light params
+                rt::RenderState3D sTex = state;
+                sTex.texture = &texRepeat;
+                sTex.alphaBlend = true;
+                (void)rt::drawMeshIndexed(target, depthPtr, stressVerts, 9, stressIdx, 12, sTex, kPitch);
+                verifyInvariants();
+
+                sTex.texture = &texClamp;
+                sTex.alphaBlend = false;
+                sTex.light.directionToLight = { qNaN, pInf, 0.0f };
+                sTex.light.shininess = qNaN;
+                (void)rt::drawMeshIndexed(target, depthPtr, stressVerts, 9, stressIdx, 12, sTex, kPitch);
+                verifyInvariants();
+
+                // NaN projection matrix must cull safely
+                rt::RenderState3D sNanProj = state;
+                sNanProj.projection.m[0][0] = qNaN;
+                const auto snp = rt::drawTriangle3D(target, depthPtr, stressVerts[3], stressVerts[4], stressVerts[5], sNanProj, kPitch);
+                PRISMX_ASSERT(snp.trianglesCulled == 1u && snp.pixelsShaded == 0u);
+                verifyInvariants();
+            }
+
+            // 2g. Bit-exact parity between drawTriangle3D and drawMeshIndexed
+            {
+                std::vector<uint32_t> cA(kW * kH, kClearBg), cB(kW * kH, kClearBg);
+                std::vector<float> dA(kW * kH, 1.0f), dB(kW * kH, 1.0f);
+                rt::Surface32 sA{ cA.data(), kW, kH, kW };
+                rt::Surface32 sB{ cB.data(), kW, kH, kW };
+                const rt::Vertex3D tri[3] = {
+                    { {  0.0f,  1.2f, 2.5f }, { 0.0f, 0.2f, -1.0f }, { 0.5f, 0.0f }, { 1.0f, 0.6f, 0.2f } },
+                    { {  1.4f, -1.0f, 3.2f }, { 0.3f, 0.0f, -1.0f }, { 1.0f, 1.0f }, { 0.2f, 0.9f, 0.4f } },
+                    { { -1.4f, -1.0f, 3.2f }, {-0.3f, 0.0f, -1.0f }, { 0.0f, 1.0f }, { 0.3f, 0.4f, 1.0f } }
+                };
+                const uint32_t idx[3] = { 0u, 1u, 2u };
+                const auto stA = rt::drawTriangle3D(sA, dA.data(), tri[0], tri[1], tri[2], state);
+                const auto stB = rt::drawMeshIndexed(sB, dB.data(), tri, 3, idx, 3, state);
+                PRISMX_ASSERT(stA.pixelsShaded > 100u && stA.pixelsShaded == stB.pixelsShaded);
+                PRISMX_ASSERT(cA == cB);
+                PRISMX_ASSERT(std::memcmp(dA.data(), dB.data(), dA.size() * sizeof(float)) == 0);
+            }
+        }
+    PRISMX_PASS()
+    return 0;
+}
+
 int main() {
     try {
         std::cout << "========================================================\n";
@@ -18931,9 +19455,10 @@ int main() {
     if (Test_PrismX_Freestanding_RT() != 0) return 1;
     if (Test_PrismX_SIMD_Parity() != 0) return 1;
     if (Test_PrismX_Pixel_Verification() != 0) return 1;
+    if (Test_PrismX_Mica_And_Raster_EdgeCases() != 0) return 1;
 
     std::cout << "========================================================\n";
-    std::cout << " ALL PRISMX GRAPHICS SUBSYSTEM TESTS PASSED! (186/186)  \n";
+    std::cout << " ALL PRISMX GRAPHICS SUBSYSTEM TESTS PASSED! (187/187)  \n";
     std::cout << "========================================================\n";
     return 0;
     } catch (const std::exception& e) {

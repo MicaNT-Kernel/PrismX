@@ -430,6 +430,73 @@ int runParitySuite() noexcept {
     if (finalCrc != kExpectedGoldenCrc) {
         return 60;
     }
+
+    // ------------------------------------------------------------------------
+    // 6. Exhaustive Mica Luminosity-Only & Fused Luminosity+Tint SSE2 Parity
+    //    (all 256 luminosityOpacity & tintA levels, Straight & Premultiplied,
+    //     all 4 dst alpha modes, non-mult-4 widths, unaligned X, clipped edges)
+    // ------------------------------------------------------------------------
+    {
+        const std::uint32_t w = 29u, h = 7u, pitch = 35u;
+        const std::size_t elems = static_cast<std::size_t>(h) * pitch;
+        rt::Surface32 sSimd{ simdBuf, w, h, pitch };
+        rt::Surface32 sScalar{ scalarBuf, w, h, pitch };
+
+        for (int dstMode = 0; dstMode < 4; ++dstMode) {
+            for (std::uint32_t lvl = 0u; lvl <= 255u; ++lvl) {
+                const std::uint8_t lumaOp = static_cast<std::uint8_t>(lvl);
+                const std::uint8_t tintA  = static_cast<std::uint8_t>(255u - lvl);
+                const std::uint8_t tR = static_cast<std::uint8_t>((lvl * 7u + 29u) & 0xFFu);
+                const std::uint8_t tG = static_cast<std::uint8_t>((lvl * 13u + 83u) & 0xFFu);
+                const std::uint8_t tB = static_cast<std::uint8_t>((lvl * 19u + 157u) & 0xFFu);
+
+                const std::int32_t ox = static_cast<std::int32_t>((lvl % 6u) - 2u); // -2..3
+                const std::int32_t oy = static_cast<std::int32_t>((lvl % 3u) - 1u); // -1..1
+                const std::int32_t rw = static_cast<std::int32_t>(1u + (lvl % 31u)); // 1..31 (clipped overhang + non-mult-4)
+                const std::int32_t rh = static_cast<std::int32_t>(1u + (lvl % 9u));
+                const rt::RectI region{ ox, oy, rw, rh };
+
+                // (a) applyLuma = true (when lvl > 0), applyTint = false
+                {
+                    const rt::MicaBackdropParams p{ 0u, 0u, rt::packBGRA(tB, tG, tR, 0u), lumaOp, rt::AlphaMode::Straight };
+                    seedPatternSurface(simdBuf, w, h, pitch, dstMode);
+                    seedPatternSurface(scalarBuf, w, h, pitch, dstMode);
+                    rt::applyMicaBackdropBlur(sSimd, region, p, scratchA, kMaxPitch);
+                    applyMicaBackdropBlurScalarRef(sScalar, region, p, scratchB, kMaxPitch);
+                    if (!buffersEqualU32(simdBuf, scalarBuf, elems)) {
+                        return 70;
+                    }
+                }
+
+                // (b) applyLuma + applyTint (Straight)
+                {
+                    const rt::MicaBackdropParams p{ 0u, 0u, rt::packBGRA(tB, tG, tR, tintA), lumaOp, rt::AlphaMode::Straight };
+                    seedPatternSurface(simdBuf, w, h, pitch, dstMode);
+                    seedPatternSurface(scalarBuf, w, h, pitch, dstMode);
+                    rt::applyMicaBackdropBlur(sSimd, region, p, scratchA, kMaxPitch);
+                    applyMicaBackdropBlurScalarRef(sScalar, region, p, scratchB, kMaxPitch);
+                    if (!buffersEqualU32(simdBuf, scalarBuf, elems)) {
+                        return 71;
+                    }
+                }
+
+                // (c) applyLuma + applyTint (Premultiplied, including saturating RGB > A and emissive A == 0)
+                {
+                    const std::uint32_t premulTint = (lvl % 9u == 0u)
+                        ? rt::packBGRA(240u, 190u, 160u, tintA)
+                        : rt::premultiplyBGRA(rt::packBGRA(tB, tG, tR, tintA));
+                    const rt::MicaBackdropParams p{ 0u, 0u, premulTint, lumaOp, rt::AlphaMode::Premultiplied };
+                    seedPatternSurface(simdBuf, w, h, pitch, dstMode);
+                    seedPatternSurface(scalarBuf, w, h, pitch, dstMode);
+                    rt::applyMicaBackdropBlur(sSimd, region, p, scratchA, kMaxPitch);
+                    applyMicaBackdropBlurScalarRef(sScalar, region, p, scratchB, kMaxPitch);
+                    if (!buffersEqualU32(simdBuf, scalarBuf, elems)) {
+                        return 72;
+                    }
+                }
+            }
+        }
+    }
     return 0;
 }
 

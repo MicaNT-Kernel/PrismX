@@ -32,6 +32,22 @@ jobs:
           sudo apt-get install -y g++-13 ninja-build
           echo "CXX=g++-13" >> $GITHUB_ENV
 
+      - name: Verify GCC Freestanding (-ffreestanding -nostdinc++ SSE2 & NO_SIMD)
+        if: matrix.os == 'ubuntu-latest' && matrix.compiler == 'gcc'
+        run: |
+          g++-13 -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -O2 -msse2 -Iinclude -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_rt_standalone.cpp -o /tmp/gcc_rt_sse2.o
+          g++-13 -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -O2 -msse2 -DPRISMX_RT_NO_SIMD -Iinclude -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_rt_standalone.cpp -o /tmp/gcc_rt_nosimd.o
+          g++-13 -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -O2 -msse2 -Iinclude -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_simd_parity.cpp -o /tmp/gcc_parity_sse2.o
+          g++-13 -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -O2 -msse2 -DPRISMX_RT_NO_SIMD -Iinclude -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_simd_parity.cpp -o /tmp/gcc_parity_nosimd.o
+
       - name: Setup Ninja on Windows
         if: matrix.os == 'windows-latest'
         run: |
