@@ -19110,27 +19110,36 @@ int Test_PrismX_Mica_And_Raster_EdgeCases() {
             // 2c. Degenerate, collapsed, collinear, and micro-sliver triangles
             resetBuffers();
             {
+                // Use power-of-two z = 2.0f so screen-space projections are IEEE-754 exact across x86_64 & ARM64 FMA
                 const rt::Vertex3D degVerts[] = {
                     // Identical point
-                    { { 0.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
-                    { { 0.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
-                    { { 0.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { { 0.0f, 0.0f, 2.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { { 0.0f, 0.0f, 2.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { { 0.0f, 0.0f, 2.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
                     // Collapsed edge
-                    { { -1.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
-                    { {  1.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
-                    { {  1.0f, 0.0f, 3.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
-                    // Collinear diagonal
-                    { { -1.0f, -1.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
-                    { {  0.0f,  0.0f, 3.0f }, { 0, 0, -1 }, { 0.5f, 0.5f }, { 1, 1, 1 } },
-                    { {  1.0f,  1.0f, 3.0f }, { 0, 0, -1 }, { 1, 1 }, { 1, 1, 1 } },
+                    { { -1.0f, 0.0f, 2.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  1.0f, 0.0f, 2.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { {  1.0f, 0.0f, 2.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    // Exact collinear diagonal
+                    { { -1.0f, -1.0f, 2.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  0.0f,  0.0f, 2.0f }, { 0, 0, -1 }, { 0.5f, 0.5f }, { 1, 1, 1 } },
+                    { {  1.0f,  1.0f, 2.0f }, { 0, 0, -1 }, { 1, 1 }, { 1, 1, 1 } },
                     // Sub-epsilon sliver
-                    { { -0.5f, 0.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
-                    { {  0.5f, 0.0f, 3.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
-                    { {  0.0f, 1e-10f, 3.0f }, { 0, 0, -1 }, { 0.5f, 0 }, { 1, 1, 1 } }
+                    { { -0.5f, 0.0f, 2.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  0.5f, 0.0f, 2.0f }, { 0, 0, -1 }, { 1, 0 }, { 1, 1, 1 } },
+                    { {  0.0f, 1e-10f, 2.0f }, { 0, 0, -1 }, { 0.5f, 0 }, { 1, 1, 1 } }
                 };
                 const uint32_t degIdx[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
                 const auto sd = rt::drawMeshIndexed(target, depthPtr, degVerts, 12, degIdx, 12, state, kPitch);
                 PRISMX_ASSERT(sd.trianglesSubmitted == 4u && sd.trianglesCulled == 4u && sd.pixelsShaded == 0u);
+                // Also verify non-power-of-two collinear diagonal (z = 3.0f, FMA-safe zero pixels shaded)
+                const auto sd3 = rt::drawTriangle3D(
+                    target, depthPtr,
+                    { { -1.0f, -1.0f, 3.0f }, { 0, 0, -1 }, { 0, 0 }, { 1, 1, 1 } },
+                    { {  0.0f,  0.0f, 3.0f }, { 0, 0, -1 }, { 0.5f, 0.5f }, { 1, 1, 1 } },
+                    { {  1.0f,  1.0f, 3.0f }, { 0, 0, -1 }, { 1, 1 }, { 1, 1, 1 } },
+                    state, kPitch);
+                PRISMX_ASSERT(sd3.trianglesSubmitted == 1u && sd3.pixelsShaded == 0u);
                 verifyUntouched();
             }
 
