@@ -521,8 +521,10 @@ public:
 };
 
 class PrismXCoreAdapterFactoryImpl : public IDXCoreAdapterFactory {
-private:
+protected:
     std::atomic<uint32_t> m_refCount{ 1 };
+
+private:
     std::mutex m_mutex;
     std::vector<ComPtr<PrismXCoreAdapterImpl>> m_allAdapters;
     struct NotificationEntry {
@@ -574,6 +576,7 @@ public:
 
     HRESULT CreateAdapterList(uint32_t numAttributes, const GUID* filterAttributes, const IID& riid, void** ppvAdapterList) override {
         if (!ppvAdapterList) return E_POINTER;
+        if (numAttributes > 0 && !filterAttributes) return E_INVALIDARG;
         std::vector<ComPtr<IDXCoreAdapter>> matched;
 
         for (auto& adapter : m_allAdapters) {
@@ -637,9 +640,16 @@ public:
 // 6. Global API Factory Function
 // ============================================================================
 
+class PrismXCoreAdapterFactorySingleton final : public PrismXCoreAdapterFactoryImpl {
+public:
+    uint32_t Release() override {
+        return m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    }
+};
+
 inline HRESULT DXCoreCreateAdapterFactory(const IID& riid, void** ppvFactory) {
     if (!ppvFactory) return E_POINTER;
-    static PrismXCoreAdapterFactoryImpl s_factory;
+    static PrismXCoreAdapterFactorySingleton s_factory;
     return s_factory.QueryInterface(riid, ppvFactory);
 }
 

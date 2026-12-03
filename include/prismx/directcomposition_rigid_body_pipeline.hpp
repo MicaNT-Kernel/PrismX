@@ -35,8 +35,9 @@ struct Vector3 {
     }
 
     [[nodiscard]] Vector3 Normalize() const noexcept {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return {0.0f, 0.0f, 1.0f};
         float len = Length();
-        if (len < 1e-6f) return {0.0f, 0.0f, 1.0f};
+        if (!std::isfinite(len) || len < 1e-6f) return {0.0f, 0.0f, 1.0f};
         return {x / len, y / len, z / len};
     }
 
@@ -89,8 +90,11 @@ struct Quaternion {
     }
 
     [[nodiscard]] Quaternion Normalize() const noexcept {
+        if (!std::isfinite(w) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            return {1.0f, 0.0f, 0.0f, 0.0f};
+        }
         float len = Length();
-        if (len < 1e-6f) return {1.0f, 0.0f, 0.0f, 0.0f};
+        if (!std::isfinite(len) || len < 1e-6f) return {1.0f, 0.0f, 0.0f, 0.0f};
         return {w / len, x / len, y / len, z / len};
     }
 
@@ -229,7 +233,19 @@ public:
 
     explicit RigidBody(const RigidBodyDesc& d, const Vector3& pos = {})
         : desc(d), position(pos) {
-        if (desc.massKg <= 1e-4f) {
+        if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) {
+            position = {0.0f, 0.0f, 0.0f};
+        }
+        desc.halfExtents.x = std::isfinite(desc.halfExtents.x) ? std::max(1e-3f, std::abs(desc.halfExtents.x)) : 0.5f;
+        desc.halfExtents.y = std::isfinite(desc.halfExtents.y) ? std::max(1e-3f, std::abs(desc.halfExtents.y)) : 0.5f;
+        desc.halfExtents.z = std::isfinite(desc.halfExtents.z) ? std::max(1e-3f, std::abs(desc.halfExtents.z)) : 0.5f;
+        desc.radius = std::isfinite(desc.radius) ? std::max(1e-3f, std::abs(desc.radius)) : 0.5f;
+        desc.restitution = std::isfinite(desc.restitution) ? std::clamp(desc.restitution, 0.0f, 1.0f) : 0.45f;
+        desc.friction = std::isfinite(desc.friction) ? std::clamp(desc.friction, 0.0f, 1.0f) : 0.5f;
+        desc.linearDamping = std::isfinite(desc.linearDamping) ? std::clamp(desc.linearDamping, 0.0f, 1.0f) : 0.99f;
+        desc.angularDamping = std::isfinite(desc.angularDamping) ? std::clamp(desc.angularDamping, 0.0f, 1.0f) : 0.98f;
+        if (!std::isfinite(desc.massKg) || desc.massKg <= 1e-4f) {
+            desc.massKg = 0.0f;
             invMass = 0.0f;
             inertiaBody = Matrix3x3::Zero();
             inertiaWorld = Matrix3x3::Zero();
@@ -255,9 +271,9 @@ public:
             }
             inertiaBody = inertia;
             invInertiaBody = Matrix3x3::Zero();
-            invInertiaBody.m[0][0] = (inertia.m[0][0] > 1e-6f) ? 1.0f / inertia.m[0][0] : 0.0f;
-            invInertiaBody.m[1][1] = (inertia.m[1][1] > 1e-6f) ? 1.0f / inertia.m[1][1] : 0.0f;
-            invInertiaBody.m[2][2] = (inertia.m[2][2] > 1e-6f) ? 1.0f / inertia.m[2][2] : 0.0f;
+            invInertiaBody.m[0][0] = (std::isfinite(inertia.m[0][0]) && inertia.m[0][0] > 1e-6f) ? 1.0f / inertia.m[0][0] : 0.0f;
+            invInertiaBody.m[1][1] = (std::isfinite(inertia.m[1][1]) && inertia.m[1][1] > 1e-6f) ? 1.0f / inertia.m[1][1] : 0.0f;
+            invInertiaBody.m[2][2] = (std::isfinite(inertia.m[2][2]) && inertia.m[2][2] > 1e-6f) ? 1.0f / inertia.m[2][2] : 0.0f;
             UpdateWorldInertia();
         }
     }
@@ -275,15 +291,21 @@ public:
     }
 
     void ApplyForce(const Vector3& force) noexcept {
+        if (!std::isfinite(force.x) || !std::isfinite(force.y) || !std::isfinite(force.z)) return;
         forceAccumulator = forceAccumulator + force;
     }
 
     void ApplyTorque(const Vector3& torque) noexcept {
+        if (!std::isfinite(torque.x) || !std::isfinite(torque.y) || !std::isfinite(torque.z)) return;
         torqueAccumulator = torqueAccumulator + torque;
     }
 
     void ApplyImpulse(const Vector3& impulse, const Vector3& contactPoint) noexcept {
         if (invMass <= 0.0f) return;
+        if (!std::isfinite(impulse.x) || !std::isfinite(impulse.y) || !std::isfinite(impulse.z) ||
+            !std::isfinite(contactPoint.x) || !std::isfinite(contactPoint.y) || !std::isfinite(contactPoint.z)) {
+            return;
+        }
         linearVelocity = linearVelocity + impulse * invMass;
         Vector3 r = contactPoint - position;
         angularVelocity = angularVelocity + invInertiaWorld.Multiply(r.Cross(impulse));
@@ -338,11 +360,15 @@ public:
     }
 
     void SetGravity(const Vector3& g) noexcept {
-        m_gravity = g;
+        if (std::isfinite(g.x) && std::isfinite(g.y) && std::isfinite(g.z)) {
+            m_gravity = g;
+        }
     }
 
     void SetFloor(float floorZ, bool enabled = true) noexcept {
-        m_floorZ = floorZ;
+        if (std::isfinite(floorZ)) {
+            m_floorZ = floorZ;
+        }
         m_floorEnabled = enabled;
     }
 
@@ -519,13 +545,13 @@ private:
                 Vector3 relVel = vA - vB;
 
                 float vn = relVel.Dot(cp.normal);
-                if (vn > 0.0f) continue; // Moving apart
+                if (!std::isfinite(vn) || vn > 0.0f) continue; // Moving apart
 
                 // Effective mass calculation
                 float termA = bA.invMass + (bA.invInertiaWorld.Multiply(rA.Cross(cp.normal))).Cross(rA).Dot(cp.normal);
                 float termB = pB ? (pB->invMass + (pB->invInertiaWorld.Multiply(rB.Cross(cp.normal))).Cross(rB).Dot(cp.normal)) : 0.0f;
                 float effMass = termA + termB;
-                if (effMass < 1e-6f) continue;
+                if (!std::isfinite(effMass) || effMass < 1e-6f) continue;
 
                 // Suppress restitution below resting velocity threshold to prevent floor micro-jitter
                 float e = 0.0f;
@@ -560,9 +586,9 @@ private:
                     float frictionEffMass = bA.invMass + (bA.invInertiaWorld.Multiply(rA.Cross(tDir))).Cross(rA).Dot(tDir);
                     if (pB) frictionEffMass += pB->invMass + (pB->invInertiaWorld.Multiply(rB.Cross(tDir))).Cross(rB).Dot(tDir);
 
-                    if (frictionEffMass > 1e-6f) {
-                        float mu = bA.desc.friction;
-                        if (pB) mu = std::sqrt(mu * pB->desc.friction);
+                    if (std::isfinite(frictionEffMass) && frictionEffMass > 1e-6f) {
+                        float mu = std::max(0.0f, bA.desc.friction);
+                        if (pB) mu = std::sqrt(mu * std::max(0.0f, pB->desc.friction));
 
                         float maxFriction = mu * cp.accumulatedNormalImpulse;
                         float remainingFriction = std::max(0.0f, maxFriction - cp.accumulatedTangentImpulse);

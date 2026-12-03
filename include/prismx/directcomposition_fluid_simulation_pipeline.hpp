@@ -62,8 +62,11 @@ struct Vector3 {
     }
 
     [[nodiscard]] Vector3 normalize() const noexcept {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            return {0.0f, 0.0f, 1.0f};
+        }
         float len = length();
-        if (len < 1e-6f) return {0.0f, 0.0f, 1.0f};
+        if (!std::isfinite(len) || len < 1e-6f) return {0.0f, 0.0f, 1.0f};
         return {x / len, y / len, z / len};
     }
 
@@ -156,14 +159,20 @@ public:
     DirectCompositionFluidSimulationEffect() = default;
 
     int32_t SetParameters(const FluidSimulationParameters& params) noexcept override {
+        auto finiteOr = [](float v, float fallback) noexcept -> float {
+            return std::isfinite(v) ? v : fallback;
+        };
         m_params = params;
         m_params.gridWidth = std::clamp(m_params.gridWidth, 8u, 256u);
         m_params.gridHeight = std::clamp(m_params.gridHeight, 8u, 256u);
-        m_params.cellSizeM = std::max(0.001f, m_params.cellSizeM);
-        m_params.waveSpeedMPerSec = std::max(0.01f, m_params.waveSpeedMPerSec);
-        m_params.dampingFactor = std::clamp(m_params.dampingFactor, 0.0f, 1.0f);
-        m_params.viscosity = std::max(0.0f, m_params.viscosity);
-        m_params.surfaceTension = std::max(0.0f, m_params.surfaceTension);
+        m_params.cellSizeM = std::clamp(finiteOr(m_params.cellSizeM, 0.02f), 0.001f, 10.0f);
+        m_params.waveSpeedMPerSec = std::clamp(finiteOr(m_params.waveSpeedMPerSec, 1.2f), 0.01f, 100.0f);
+        m_params.dampingFactor = std::clamp(finiteOr(m_params.dampingFactor, 0.015f), 0.0f, 1.0f);
+        m_params.viscosity = std::clamp(finiteOr(m_params.viscosity, 0.001f), 0.0f, 100.0f);
+        m_params.surfaceTension = std::clamp(finiteOr(m_params.surfaceTension, 0.0728f), 0.0f, 100.0f);
+        m_params.gravityMPerSec2 = std::clamp(finiteOr(m_params.gravityMPerSec2, 9.80665f), 0.0f, 1000.0f);
+        m_params.impulseRadiusM = std::clamp(finiteOr(m_params.impulseRadiusM, 0.08f), 0.001f, 100.0f);
+        m_params.impulseStrength = std::clamp(finiteOr(m_params.impulseStrength, 1.5f), -1e4f, 1e4f);
         return S_OK;
     }
 
@@ -206,12 +215,13 @@ public:
     }
 
     int32_t ResetState() noexcept override {
+        if (!m_effect) return E_POINTER;
         FluidSimulationParameters p{};
-        m_effect->GetParameters(&p);
+        if (m_effect) m_effect->GetParameters(&p);
         m_w = p.gridWidth;
         m_h = p.gridHeight;
 
-        size_t totalCells = static_cast<size_t>(m_w * m_h);
+        size_t totalCells = static_cast<size_t>(m_w) * static_cast<size_t>(m_h);
         m_heightCurrent.assign(totalCells, 0.0f);
         m_heightPrevious.assign(totalCells, 0.0f);
         m_heightNext.assign(totalCells, 0.0f);
@@ -223,20 +233,27 @@ public:
     }
 
     int32_t InjectImpulse(float normX, float normY, float amplitude) noexcept override {
+        if (!m_effect) return E_POINTER;
         if (!std::isfinite(normX) || !std::isfinite(normY) || !std::isfinite(amplitude)) {
+            return E_INVALIDARG;
+        }
+        if (m_w == 0 || m_h == 0 || m_heightCurrent.size() < static_cast<size_t>(m_w) * m_h) {
             return E_INVALIDARG;
         }
         normX = std::clamp(normX, 0.0f, 1.0f);
         normY = std::clamp(normY, 0.0f, 1.0f);
+        amplitude = std::clamp(amplitude, -1e4f, 1e4f);
 
         FluidSimulationParameters p{};
-        m_effect->GetParameters(&p);
+        if (m_effect) m_effect->GetParameters(&p);
 
         float centerX = normX * static_cast<float>(m_w - 1);
         float centerY = normY * static_cast<float>(m_h - 1);
 
-        float radiusCells = (p.impulseRadiusM / p.cellSizeM);
-        if (radiusCells < 1.0f) radiusCells = 1.0f;
+        const float maxRadiusCells = static_cast<float>(std::max(m_w, m_h)) * 2.0f;
+        float radiusCells = (p.cellSizeM > 0.0f) ? (p.impulseRadiusM / p.cellSizeM) : 1.0f;
+        if (!std::isfinite(radiusCells) || radiusCells < 1.0f) radiusCells = 1.0f;
+        if (radiusCells > maxRadiusCells) radiusCells = maxRadiusCells;
         float radiusSq = radiusCells * radiusCells;
 
         int minX = std::max(0, static_cast<int>(std::floor(centerX - radiusCells)));
@@ -263,10 +280,14 @@ public:
     }
 
     int32_t StepSimulation(float dtSec) noexcept override {
+        if (!m_effect) return E_POINTER;
         if (!std::isfinite(dtSec) || dtSec <= 0.0f) return E_INVALIDARG;
+        if (m_w < 2 || m_h < 2 || m_heightCurrent.size() < static_cast<size_t>(m_w) * m_h) {
+            return E_INVALIDARG;
+        }
 
         FluidSimulationParameters p{};
-        m_effect->GetParameters(&p);
+        if (m_effect) m_effect->GetParameters(&p);
 
         float c = p.waveSpeedMPerSec;
         float dx = p.cellSizeM;
@@ -275,7 +296,7 @@ public:
         // CFL condition check: c * dt / dx <= 1 / sqrt(2) ~ 0.707
         float cfl = c * dtSec / dx;
         float effectiveDt = dtSec;
-        if (cfl > 0.70f) {
+        if (!std::isfinite(cfl) || cfl > 0.70f) {
             effectiveDt = 0.70f * dx / c;
         }
 
@@ -325,12 +346,15 @@ public:
                     }
                 }
 
+                if (!std::isfinite(nextVal)) nextVal = 0.0f;
                 m_heightNext[idx] = nextVal;
 
                 double absDisp = std::abs(static_cast<double>(nextVal));
                 if (absDisp > maxDisp) maxDisp = absDisp;
 
-                float vel = (nextVal - curr) / effectiveDt;
+                double vel = (effectiveDt > 1e-6f)
+                    ? (static_cast<double>(nextVal) - static_cast<double>(curr)) / static_cast<double>(effectiveDt)
+                    : 0.0;
                 kinetic += 0.5 * vel * vel;
             }
         }
@@ -384,7 +408,7 @@ public:
         normY = std::clamp(normY, 0.0f, 1.0f);
 
         FluidSimulationParameters p{};
-        m_effect->GetParameters(&p);
+        if (m_effect) m_effect->GetParameters(&p);
 
         float fx = normX * static_cast<float>(m_w - 1);
         float fy = normY * static_cast<float>(m_h - 1);

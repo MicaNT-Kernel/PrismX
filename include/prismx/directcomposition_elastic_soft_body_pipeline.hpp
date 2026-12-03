@@ -63,8 +63,11 @@ struct Vector3 {
     }
 
     [[nodiscard]] Vector3 normalize() const noexcept {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            return {0.0f, 0.0f, 1.0f};
+        }
         float len = length();
-        if (len < 1e-6f) return {0.0f, 0.0f, 1.0f};
+        if (!std::isfinite(len) || len < 1e-6f) return {0.0f, 0.0f, 1.0f};
         return {x / len, y / len, z / len};
     }
 
@@ -177,16 +180,21 @@ public:
     DirectCompositionDeformableMeshEffect() = default;
 
     int32_t SetParameters(const ElasticDeformationParameters& params) noexcept override {
+        auto finiteOr = [](float v, float fallback) noexcept -> float {
+            return std::isfinite(v) ? v : fallback;
+        };
         m_params = params;
         m_params.gridDimX = std::clamp(m_params.gridDimX, 2u, 8u);
         m_params.gridDimY = std::clamp(m_params.gridDimY, 2u, 8u);
         m_params.gridDimZ = std::clamp(m_params.gridDimZ, 2u, 8u);
-        m_params.nodeSpacingM = std::max(0.005f, m_params.nodeSpacingM);
-        m_params.particleMassKg = std::max(0.001f, m_params.particleMassKg);
-        m_params.youngsModulus = std::max(10.0f, m_params.youngsModulus);
-        m_params.dampingRatio = std::max(0.0f, m_params.dampingRatio);
-        m_params.volumeStiffness = std::max(0.0f, m_params.volumeStiffness);
-        m_params.restitution = std::clamp(m_params.restitution, 0.0f, 1.0f);
+        m_params.nodeSpacingM = std::clamp(finiteOr(m_params.nodeSpacingM, 0.05f), 0.005f, 10.0f);
+        m_params.particleMassKg = std::clamp(finiteOr(m_params.particleMassKg, 0.05f), 0.001f, 1000.0f);
+        m_params.youngsModulus = std::clamp(finiteOr(m_params.youngsModulus, 450.0f), 10.0f, 1e5f);
+        m_params.dampingRatio = std::clamp(finiteOr(m_params.dampingRatio, 2.0f), 0.0f, 1000.0f);
+        m_params.volumeStiffness = std::clamp(finiteOr(m_params.volumeStiffness, 300.0f), 0.0f, 1e5f);
+        m_params.gravityMPerSec2 = std::clamp(finiteOr(m_params.gravityMPerSec2, -9.80665f), -1e3f, 1e3f);
+        m_params.floorZ = std::clamp(finiteOr(m_params.floorZ, -0.20f), -1e4f, 1e4f);
+        m_params.restitution = std::clamp(finiteOr(m_params.restitution, 0.35f), 0.0f, 1.0f);
         return S_OK;
     }
 
@@ -224,6 +232,7 @@ public:
     }
 
     int32_t ResetToRest() noexcept override {
+        if (!m_effect) return E_POINTER;
         ElasticDeformationParameters p{};
         m_effect->GetParameters(&p);
 
@@ -310,23 +319,36 @@ public:
     }
 
     int32_t ApplyImpulse(const Vector3& origin, float radiusM, const Vector3& forceN) noexcept override {
-        if (!std::isfinite(radiusM) || radiusM <= 0.0f) return E_INVALIDARG;
-        float rSq = radiusM * radiusM;
+        if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+            !std::isfinite(radiusM) || radiusM <= 0.0f ||
+            !std::isfinite(forceN.x) || !std::isfinite(forceN.y) || !std::isfinite(forceN.z)) {
+            return E_INVALIDARG;
+        }
+        const float clampedRadius = std::min(radiusM, 1e4f);
+        const Vector3 clampedForce{
+            std::clamp(forceN.x, -1e5f, 1e5f),
+            std::clamp(forceN.y, -1e5f, 1e5f),
+            std::clamp(forceN.z, -1e5f, 1e5f)
+        };
+        float rSq = clampedRadius * clampedRadius;
+        constexpr float kImpulseDurationSec = 0.004f; // Convert contact force (N) to momentum impulse (N*s)
 
         for (auto& particle : m_particles) {
             if (particle.isPinned) continue;
             Vector3 diff = particle.position - origin;
             float distSq = diff.lengthSquared();
-            if (distSq <= rSq) {
-                float factor = 1.0f - std::sqrt(distSq) / radiusM;
-                particle.velocity = particle.velocity + (forceN * (factor * particle.invMass));
+            if (std::isfinite(distSq) && distSq <= rSq) {
+                float factor = 1.0f - std::sqrt(distSq) / clampedRadius;
+                particle.velocity = particle.velocity + (clampedForce * (kImpulseDurationSec * factor * particle.invMass));
             }
         }
         return S_OK;
     }
 
     int32_t StepSimulation(float dtSec) noexcept override {
+        if (!m_effect) return E_POINTER;
         if (!std::isfinite(dtSec) || dtSec <= 0.0f) return E_INVALIDARG;
+        if (m_particles.empty()) return S_OK;
 
         ElasticDeformationParameters p{};
         m_effect->GetParameters(&p);
@@ -355,31 +377,38 @@ public:
 
                 Vector3 delta = pB.position - pA.position;
                 float currentLen = delta.length();
-                if (currentLen < 1e-6f) continue;
+                if (!std::isfinite(currentLen) || currentLen < 1e-6f) continue;
 
                 Vector3 dir = delta / currentLen;
                 float displacement = currentLen - spring.restLength;
 
-                // Hooke's Law: F_elastic = k * displacement
-                Vector3 fElastic = dir * (spring.stiffness * displacement);
+                // Hooke's Law: F_elastic = k * displacement (clamped for symplectic Euler stability)
+                float invMassSum = pA.invMass + pB.invMass;
+                float maxStableK = (invMassSum > 1e-6f) ? (0.45f / (h * h * invMassSum)) : spring.stiffness;
+                float effStiffness = std::min(spring.stiffness, maxStableK);
+                Vector3 fElastic = dir * (effStiffness * displacement);
 
-                // Viscous Damping: F_damping = d * (v_rel . dir)
+                // Viscous Damping: F_damping = d * (v_rel . dir), bounded to prevent velocity sign-flip instability
                 Vector3 relVel = pB.velocity - pA.velocity;
-                Vector3 fDamping = dir * (spring.damping * relVel.dot(dir));
+                float relVelAlong = relVel.dot(dir);
+                float maxStableDamp = (invMassSum > 1e-6f) ? (0.25f / (h * invMassSum)) : spring.damping;
+                float effDamp = std::min(spring.damping, maxStableDamp);
+                Vector3 fDamping = dir * (effDamp * relVelAlong);
 
                 Vector3 fTotal = fElastic + fDamping;
                 pA.force = pA.force + fTotal;
                 pB.force = pB.force - fTotal;
 
-                totalDefEnergy += 0.5 * static_cast<double>(spring.stiffness) * static_cast<double>(displacement * displacement);
+                totalDefEnergy += 0.5 * static_cast<double>(effStiffness) * static_cast<double>(displacement * displacement);
                 m_metrics.totalSpringEvaluations++;
             }
 
             // 3. Hydrostatic Volume Preservation Bulge Force
             double curVol = ComputeCurrentVolume();
-            if (m_metrics.restVolumeM3 > 1e-6 && p.volumeStiffness > 0.0f) {
-                double volRatio = (curVol - m_metrics.restVolumeM3) / m_metrics.restVolumeM3;
-                float pressure = static_cast<float>(-p.volumeStiffness * volRatio);
+            if (std::isfinite(curVol) && m_metrics.restVolumeM3 > 1e-6 && p.volumeStiffness > 0.0f) {
+                double volRatio = std::clamp((curVol - m_metrics.restVolumeM3) / m_metrics.restVolumeM3, -2.0, 2.0);
+                float pressure = static_cast<float>(-p.volumeStiffness * p.nodeSpacingM * volRatio);
+                if (!std::isfinite(pressure)) pressure = 0.0f;
 
                 // Compute geometric centroid
                 Vector3 centroid{0.0f, 0.0f, 0.0f};
@@ -400,10 +429,19 @@ public:
                 if (particle.isPinned || particle.invMass <= 0.0f) continue;
 
                 // Update velocity: v += (F / m) * h
-                particle.velocity = particle.velocity + (particle.force * (particle.invMass * h));
+                particle.velocity = (particle.velocity + (particle.force * (particle.invMass * h))) * 0.995f;
+                if (!std::isfinite(particle.velocity.x)) particle.velocity.x = 0.0f;
+                if (!std::isfinite(particle.velocity.y)) particle.velocity.y = 0.0f;
+                if (!std::isfinite(particle.velocity.z)) particle.velocity.z = 0.0f;
+                particle.velocity.x = std::clamp(particle.velocity.x, -1e3f, 1e3f);
+                particle.velocity.y = std::clamp(particle.velocity.y, -1e3f, 1e3f);
+                particle.velocity.z = std::clamp(particle.velocity.z, -1e3f, 1e3f);
 
                 // Update position: x += v * h
                 particle.position = particle.position + (particle.velocity * h);
+                if (!std::isfinite(particle.position.x)) particle.position.x = particle.restPosition.x;
+                if (!std::isfinite(particle.position.y)) particle.position.y = particle.restPosition.y;
+                if (!std::isfinite(particle.position.z)) particle.position.z = particle.restPosition.z;
 
                 // Floor collision constraint
                 if (particle.position.z < p.floorZ) {
@@ -567,8 +605,8 @@ public:
         }
 
         Vector3 posTopSquished = m_visual->GetNodePosition(topNode);
-        // Top surface must have squished downwards under impulse
-        if (posTopSquished.z >= posTopInit.z) return false;
+        // Top surface must have squished downwards under impulse (and remain finite!)
+        if (!std::isfinite(posTopSquished.z) || posTopSquished.z >= posTopInit.z) return false;
 
         // Pillar 4: Floor Boundary Contact & Non-Penetration Constraint
         for (int step = 0; step < 20; ++step) {
@@ -576,17 +614,18 @@ public:
         }
         for (uint32_t i = 0; i < 27; ++i) {
             Vector3 nodePos = m_visual->GetNodePosition(i);
-            if (nodePos.z < p.floorZ - 0.005f) return false; // Floor non-penetration
+            if (!std::isfinite(nodePos.z) || nodePos.z < p.floorZ - 0.005f) return false; // Floor non-penetration
         }
 
         // Pillar 5: Rebound Recoil & Elastic Restoring Force
         // After bouncing off floor, top surface should rebound upward
         Vector3 posTopRebound = m_visual->GetNodePosition(topNode);
-        if (posTopRebound.z <= p.floorZ) return false;
+        if (!std::isfinite(posTopRebound.z) || posTopRebound.z <= p.floorZ) return false;
 
         // Analytical normal verification
         Vector3 norm = m_visual->ComputeSurfaceNormal(0, 1, 3);
-        if (std::abs(norm.length() - 1.0f) > 1e-3f) return false;
+        if (!std::isfinite(norm.x) || !std::isfinite(norm.y) || !std::isfinite(norm.z) ||
+            std::abs(norm.length() - 1.0f) > 1e-3f) return false;
 
         // Pillar 6: High-Throughput Stress Test & Sub-75us Latency
         if (!RunStressTest(200)) return false;

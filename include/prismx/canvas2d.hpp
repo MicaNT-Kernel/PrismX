@@ -54,12 +54,16 @@ struct CanvasColor {
     float b{ 0.0f };
     float a{ 1.0f };
 
+    static constexpr float SafeClamp01(float v) noexcept {
+        return !(v > 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v);
+    }
+
     constexpr CanvasColor() = default;
     constexpr CanvasColor(float r_, float g_, float b_, float a_ = 1.0f)
-        : r(std::clamp(r_, 0.0f, 1.0f)),
-          g(std::clamp(g_, 0.0f, 1.0f)),
-          b(std::clamp(b_, 0.0f, 1.0f)),
-          a(std::clamp(a_, 0.0f, 1.0f)) {}
+        : r(SafeClamp01(r_)),
+          g(SafeClamp01(g_)),
+          b(SafeClamp01(b_)),
+          a(SafeClamp01(a_)) {}
 
     static constexpr CanvasColor FromRgba8(uint32_t c) noexcept {
         return {
@@ -79,11 +83,17 @@ struct CanvasColor {
         };
     }
 
+    static uint8_t SafeChannelToU8(float c) noexcept {
+        if (!std::isfinite(c) || c <= 0.0f) return 0u;
+        if (c >= 1.0f) return 255u;
+        return static_cast<uint8_t>(std::clamp(c * 255.0f + 0.5f, 0.0f, 255.0f));
+    }
+
     uint32_t ToRgba8() const noexcept {
-        uint8_t ir = static_cast<uint8_t>(std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f));
-        uint8_t ig = static_cast<uint8_t>(std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f));
-        uint8_t ib = static_cast<uint8_t>(std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f));
-        uint8_t ia = static_cast<uint8_t>(std::clamp(a * 255.0f + 0.5f, 0.0f, 255.0f));
+        uint8_t ir = SafeChannelToU8(r);
+        uint8_t ig = SafeChannelToU8(g);
+        uint8_t ib = SafeChannelToU8(b);
+        uint8_t ia = SafeChannelToU8(a);
         return (static_cast<uint32_t>(ir) << 24) |
                (static_cast<uint32_t>(ig) << 16) |
                (static_cast<uint32_t>(ib) << 8) |
@@ -91,10 +101,10 @@ struct CanvasColor {
     }
 
     uint32_t ToBgra8() const noexcept {
-        uint8_t ir = static_cast<uint8_t>(std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f));
-        uint8_t ig = static_cast<uint8_t>(std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f));
-        uint8_t ib = static_cast<uint8_t>(std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f));
-        uint8_t ia = static_cast<uint8_t>(std::clamp(a * 255.0f + 0.5f, 0.0f, 255.0f));
+        uint8_t ir = SafeChannelToU8(r);
+        uint8_t ig = SafeChannelToU8(g);
+        uint8_t ib = SafeChannelToU8(b);
+        uint8_t ia = SafeChannelToU8(a);
         return (static_cast<uint32_t>(ia) << 24) |
                (static_cast<uint32_t>(ir) << 16) |
                (static_cast<uint32_t>(ig) << 8) |
@@ -111,7 +121,7 @@ struct CanvasColor {
     }
 
     static CanvasColor Lerp(const CanvasColor& c1, const CanvasColor& c2, float t) noexcept {
-        float f = std::clamp(t, 0.0f, 1.0f);
+        float f = SafeClamp01(t);
         return {
             c1.r + (c2.r - c1.r) * f,
             c1.g + (c2.g - c1.g) * f,
@@ -302,12 +312,17 @@ struct ImageData {
 
     CanvasColor GetPixel(uint32_t x, uint32_t y) const noexcept {
         if (x >= width || y >= height) return CanvasColor::Transparent();
-        return CanvasColor::FromRgba8(pixels[y * width + x]);
+        size_t idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+        if (idx >= pixels.size()) return CanvasColor::Transparent();
+        return CanvasColor::FromRgba8(pixels[idx]);
     }
 
     void SetPixel(uint32_t x, uint32_t y, const CanvasColor& c) noexcept {
         if (x < width && y < height) {
-            pixels[y * width + x] = c.ToRgba8();
+            size_t idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+            if (idx < pixels.size()) {
+                pixels[idx] = c.ToRgba8();
+            }
         }
     }
 };
@@ -319,8 +334,14 @@ private:
     std::vector<uint32_t> m_pixels; // Stored as 32-bit RGBA (0xRRGGBBAA)
 
 public:
-    PixelSurface(uint32_t width, uint32_t height, CanvasColor clearColor = CanvasColor::Transparent())
-        : m_width(width), m_height(height), m_pixels(width * height, clearColor.ToRgba8()) {}
+    PixelSurface(uint32_t width, uint32_t height, CanvasColor clearColor = CanvasColor::Transparent()) {
+        constexpr uint64_t kMaxCanvasPixels = 64ULL * 1024 * 1024;
+        if (width > 0 && height > 0 && static_cast<uint64_t>(width) <= kMaxCanvasPixels / height) {
+            m_width = width;
+            m_height = height;
+            m_pixels.assign(static_cast<size_t>(width) * static_cast<size_t>(height), clearColor.ToRgba8());
+        }
+    }
 
     uint32_t GetWidth() const noexcept { return m_width; }
     uint32_t GetHeight() const noexcept { return m_height; }
@@ -334,12 +355,12 @@ public:
 
     CanvasColor GetPixel(uint32_t x, uint32_t y) const noexcept {
         if (x >= m_width || y >= m_height) return CanvasColor::Transparent();
-        return CanvasColor::FromRgba8(m_pixels[y * m_width + x]);
+        return CanvasColor::FromRgba8(m_pixels[static_cast<size_t>(y) * m_width + x]);
     }
 
     void SetPixel(uint32_t x, uint32_t y, const CanvasColor& c) noexcept {
         if (x < m_width && y < m_height) {
-            m_pixels[y * m_width + x] = c.ToRgba8();
+            m_pixels[static_cast<size_t>(y) * m_width + x] = c.ToRgba8();
         }
     }
 
@@ -352,8 +373,12 @@ public:
 
     CanvasColor SampleBilinear(float u, float v) const noexcept {
         if (m_width == 0 || m_height == 0) return CanvasColor::Transparent();
-        float x = std::clamp(u * m_width - 0.5f, 0.0f, static_cast<float>(m_width - 1));
-        float y = std::clamp(v * m_height - 0.5f, 0.0f, static_cast<float>(m_height - 1));
+        if (!std::isfinite(u)) u = 0.0f;
+        if (!std::isfinite(v)) v = 0.0f;
+        float x = std::clamp(u * static_cast<float>(m_width) - 0.5f, 0.0f, static_cast<float>(m_width - 1));
+        float y = std::clamp(v * static_cast<float>(m_height) - 0.5f, 0.0f, static_cast<float>(m_height - 1));
+        if (!std::isfinite(x)) x = 0.0f;
+        if (!std::isfinite(y)) y = 0.0f;
 
         uint32_t x0 = static_cast<uint32_t>(x);
         uint32_t y0 = static_cast<uint32_t>(y);
@@ -539,10 +564,11 @@ public:
 
         Point2D d = m_p1 - m_p0;
         float lenSq = d.LengthSquared();
-        if (lenSq < 1e-6f) return m_stops[0].color;
+        if (!std::isfinite(lenSq) || lenSq < 1e-6f || !std::isfinite(x) || !std::isfinite(y)) return m_stops[0].color;
 
         Point2D pt{ x, y };
         float t = (pt - m_p0).Dot(d) / lenSq;
+        if (!std::isfinite(t)) return m_stops[0].color;
 
         if (m_spread == SpreadMethod::Repeat) {
             t = t - std::floor(t);
@@ -550,7 +576,7 @@ public:
             float m = std::fmod(std::abs(t), 2.0f);
             t = (m > 1.0f) ? (2.0f - m) : m;
         } else {
-            t = std::clamp(t, 0.0f, 1.0f);
+            t = CanvasColor::SafeClamp01(t);
         }
 
         if (t <= m_stops.front().offset) return m_stops.front().color;
@@ -609,9 +635,13 @@ public:
         if (m_stops.empty()) return CanvasColor::Transparent();
         if (m_stops.size() == 1) return m_stops[0].color;
 
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(m_r0) || !std::isfinite(m_r1)) {
+            return m_stops[0].color;
+        }
         Point2D pt{ x, y };
         float dist = (pt - m_c0).Length();
         float t = (m_r1 > m_r0) ? ((dist - m_r0) / (m_r1 - m_r0)) : 0.0f;
+        if (!std::isfinite(t)) return m_stops[0].color;
 
         if (m_spread == SpreadMethod::Repeat) {
             t = t - std::floor(t);
@@ -619,7 +649,7 @@ public:
             float m = std::fmod(std::abs(t), 2.0f);
             t = (m > 1.0f) ? (2.0f - m) : m;
         } else {
-            t = std::clamp(t, 0.0f, 1.0f);
+            t = CanvasColor::SafeClamp01(t);
         }
 
         if (t <= m_stops.front().offset) return m_stops.front().color;
@@ -673,11 +703,18 @@ public:
 
     CanvasColor Sample(float x, float y) const override {
         if (m_stops.empty()) return CanvasColor::Transparent();
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(m_startAngle) ||
+            !std::isfinite(m_center.x) || !std::isfinite(m_center.y)) {
+            return m_stops.front().color;
+        }
+        constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
         float angle = std::atan2(y - m_center.y, x - m_center.x) - m_startAngle;
-        while (angle < 0.0f) angle += 2.0f * std::numbers::pi_v<float>;
-        while (angle >= 2.0f * std::numbers::pi_v<float>) angle -= 2.0f * std::numbers::pi_v<float>;
+        angle = std::fmod(angle, kTwoPi);
+        if (!std::isfinite(angle)) return m_stops.front().color;
+        if (angle < 0.0f) angle += kTwoPi;
+        if (angle >= kTwoPi) angle -= kTwoPi;
 
-        float t = angle / (2.0f * std::numbers::pi_v<float>);
+        float t = CanvasColor::SafeClamp01(angle / kTwoPi);
 
         if (t <= m_stops.front().offset) return m_stops.front().color;
         if (t >= m_stops.back().offset) return m_stops.back().color;
@@ -725,16 +762,18 @@ public:
     BrushType GetType() const override { return BrushType::Pattern; }
 
     CanvasColor Sample(float x, float y) const override {
-        if (!m_image || m_image->GetWidth() == 0 || m_image->GetHeight() == 0) return CanvasColor::Transparent();
+        if (!m_image || m_image->GetWidth() == 0 || m_image->GetHeight() == 0 ||
+            !std::isfinite(x) || !std::isfinite(y)) return CanvasColor::Transparent();
 
-        float u = x / m_image->GetWidth();
-        float v = y / m_image->GetHeight();
+        float u = x / static_cast<float>(m_image->GetWidth());
+        float v = y / static_cast<float>(m_image->GetHeight());
+        if (!std::isfinite(u) || !std::isfinite(v)) return CanvasColor::Transparent();
 
         if (m_repeatX == SpreadMethod::Repeat) u = u - std::floor(u);
-        else u = std::clamp(u, 0.0f, 1.0f);
+        else u = CanvasColor::SafeClamp01(u);
 
         if (m_repeatY == SpreadMethod::Repeat) v = v - std::floor(v);
-        else v = std::clamp(v, 0.0f, 1.0f);
+        else v = CanvasColor::SafeClamp01(v);
 
         return m_image->SampleBilinear(u, v);
     }
@@ -881,16 +920,30 @@ private:
     // Helper: Rasterize a single triangle with Barycentric Coordinates & Brush Sampling
     void RasterizeTriangle(const Point2D& v0, const Point2D& v1, const Point2D& v2, IPrismBrush* pBrush) {
         if (!pBrush || m_surface.GetWidth() == 0 || m_surface.GetHeight() == 0) return;
-        float minX = std::max(0.0f, std::floor(std::min({ v0.x, v1.x, v2.x })));
-        float maxX = std::min(static_cast<float>(m_surface.GetWidth() - 1), std::ceil(std::max({ v0.x, v1.x, v2.x })));
-        float minY = std::max(0.0f, std::floor(std::min({ v0.y, v1.y, v2.y })));
-        float maxY = std::min(static_cast<float>(m_surface.GetHeight() - 1), std::ceil(std::max({ v0.y, v1.y, v2.y })));
+        if (!std::isfinite(v0.x) || !std::isfinite(v0.y) ||
+            !std::isfinite(v1.x) || !std::isfinite(v1.y) ||
+            !std::isfinite(v2.x) || !std::isfinite(v2.y)) {
+            return;
+        }
+        float maxWf = static_cast<float>(m_surface.GetWidth() - 1);
+        float maxHf = static_cast<float>(m_surface.GetHeight() - 1);
+        float rawMinX = std::floor(std::min({ v0.x, v1.x, v2.x }));
+        float rawMaxX = std::ceil(std::max({ v0.x, v1.x, v2.x }));
+        float rawMinY = std::floor(std::min({ v0.y, v1.y, v2.y }));
+        float rawMaxY = std::ceil(std::max({ v0.y, v1.y, v2.y }));
+        if (rawMaxX < 0.0f || rawMinX > maxWf || rawMaxY < 0.0f || rawMinY > maxHf) return;
+
+        float minX = std::clamp(rawMinX, 0.0f, maxWf);
+        float maxX = std::clamp(rawMaxX, 0.0f, maxWf);
+        float minY = std::clamp(rawMinY, 0.0f, maxHf);
+        float maxY = std::clamp(rawMaxY, 0.0f, maxHf);
 
         if (minX > maxX || minY > maxY) return;
 
         float area = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
-        if (std::abs(area) < 1e-6f) return;
+        if (!std::isfinite(area) || std::abs(area) < 1e-6f) return;
         float invArea = 1.0f / area;
+        if (!std::isfinite(invArea)) return;
 
         // 2x2 Subpixel Supersampling for anti-aliasing
         static constexpr float subOffsets[4][2] = {
@@ -1037,7 +1090,7 @@ public:
     }
 
     void SetLineWidth(float width) override {
-        m_state.lineWidth = std::max(0.01f, width);
+        m_state.lineWidth = std::isfinite(width) ? std::max(0.01f, width) : 1.0f;
     }
 
     void SetLineCap(LineCap cap) override {
@@ -1049,11 +1102,11 @@ public:
     }
 
     void SetMiterLimit(float limit) override {
-        m_state.miterLimit = std::max(1.0f, limit);
+        m_state.miterLimit = std::isfinite(limit) ? std::max(1.0f, limit) : 10.0f;
     }
 
     void SetGlobalAlpha(float alpha) override {
-        m_state.globalAlpha = std::clamp(alpha, 0.0f, 1.0f);
+        m_state.globalAlpha = CanvasColor::SafeClamp01(alpha);
     }
 
     void SetGlobalCompositeOperation(BlendMode mode) override {
@@ -1062,22 +1115,36 @@ public:
 
     void SetShadow(const CanvasColor& color, float blur, float offsetX, float offsetY) override {
         m_state.shadowColor = color;
-        m_state.shadowBlur = std::max(0.0f, blur);
-        m_state.shadowOffsetX = offsetX;
-        m_state.shadowOffsetY = offsetY;
+        m_state.shadowBlur = std::isfinite(blur) ? std::max(0.0f, blur) : 0.0f;
+        m_state.shadowOffsetX = std::isfinite(offsetX) ? offsetX : 0.0f;
+        m_state.shadowOffsetY = std::isfinite(offsetY) ? offsetY : 0.0f;
     }
 
     void ClearRect(float x, float y, float w, float h) override {
-        if (m_surface.GetWidth() == 0 || m_surface.GetHeight() == 0 || w <= 0.0f || h <= 0.0f) return;
+        if (m_surface.GetWidth() == 0 || m_surface.GetHeight() == 0 ||
+            !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+            w <= 0.0f || h <= 0.0f) return;
         Point2D p0 = m_state.transform.TransformPoint({ x, y });
         Point2D p1 = m_state.transform.TransformPoint({ x + w, y });
         Point2D p2 = m_state.transform.TransformPoint({ x + w, y + h });
         Point2D p3 = m_state.transform.TransformPoint({ x, y + h });
+        if (!std::isfinite(p0.x) || !std::isfinite(p0.y) ||
+            !std::isfinite(p1.x) || !std::isfinite(p1.y) ||
+            !std::isfinite(p2.x) || !std::isfinite(p2.y) ||
+            !std::isfinite(p3.x) || !std::isfinite(p3.y)) return;
 
-        int minX = std::max(0, static_cast<int>(std::floor(std::min({ p0.x, p1.x, p2.x, p3.x }))));
-        int maxX = std::min(static_cast<int>(m_surface.GetWidth() - 1), static_cast<int>(std::ceil(std::max({ p0.x, p1.x, p2.x, p3.x }))));
-        int minY = std::max(0, static_cast<int>(std::floor(std::min({ p0.y, p1.y, p2.y, p3.y }))));
-        int maxY = std::min(static_cast<int>(m_surface.GetHeight() - 1), static_cast<int>(std::ceil(std::max({ p0.y, p1.y, p2.y, p3.y }))));
+        float maxWf = static_cast<float>(m_surface.GetWidth() - 1);
+        float maxHf = static_cast<float>(m_surface.GetHeight() - 1);
+        float fMinX = std::floor(std::min({ p0.x, p1.x, p2.x, p3.x }));
+        float fMaxX = std::ceil(std::max({ p0.x, p1.x, p2.x, p3.x }));
+        float fMinY = std::floor(std::min({ p0.y, p1.y, p2.y, p3.y }));
+        float fMaxY = std::ceil(std::max({ p0.y, p1.y, p2.y, p3.y }));
+        if (fMaxX < 0.0f || fMinX > maxWf || fMaxY < 0.0f || fMinY > maxHf) return;
+
+        int minX = static_cast<int>(std::clamp(fMinX, 0.0f, maxWf));
+        int maxX = static_cast<int>(std::clamp(fMaxX, 0.0f, maxWf));
+        int minY = static_cast<int>(std::clamp(fMinY, 0.0f, maxHf));
+        int maxY = static_cast<int>(std::clamp(fMaxY, 0.0f, maxHf));
 
         for (int py = minY; py <= maxY; ++py) {
             for (int px = minX; px <= maxX; ++px) {
@@ -1162,12 +1229,15 @@ public:
     }
 
     void Arc(float x, float y, float radius, float startAngle, float endAngle, bool counterclockwise = false) override {
-        if (radius < 0.0f) return;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(radius) ||
+            !std::isfinite(startAngle) || !std::isfinite(endAngle) || radius < 0.0f) return;
         float span = endAngle - startAngle;
+        if (!std::isfinite(span)) return;
         if (!counterclockwise && span < 0.0f) span += 2.0f * std::numbers::pi_v<float>;
         else if (counterclockwise && span > 0.0f) span -= 2.0f * std::numbers::pi_v<float>;
 
-        int segments = std::max(16, static_cast<int>(std::abs(span) / (std::numbers::pi_v<float> / 16.0f)));
+        float rawSegs = std::abs(span) / (std::numbers::pi_v<float> / 16.0f);
+        int segments = std::clamp(static_cast<int>(std::min(rawSegs, 4096.0f)), 16, 4096);
         float step = span / segments;
 
         const auto& cmds = m_currentPath.GetCommands();
@@ -1192,12 +1262,16 @@ public:
     }
 
     void Ellipse(float x, float y, float rx, float ry, float rotation, float startAngle, float endAngle, bool counterclockwise = false) override {
-        if (rx < 0.0f || ry < 0.0f) return;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(rx) || !std::isfinite(ry) ||
+            !std::isfinite(rotation) || !std::isfinite(startAngle) || !std::isfinite(endAngle) ||
+            rx < 0.0f || ry < 0.0f) return;
         float span = endAngle - startAngle;
+        if (!std::isfinite(span)) return;
         if (!counterclockwise && span < 0.0f) span += 2.0f * std::numbers::pi_v<float>;
         else if (counterclockwise && span > 0.0f) span -= 2.0f * std::numbers::pi_v<float>;
 
-        int segments = std::max(20, static_cast<int>(std::abs(span) / (std::numbers::pi_v<float> / 16.0f)));
+        float rawSegs = std::abs(span) / (std::numbers::pi_v<float> / 16.0f);
+        int segments = std::clamp(static_cast<int>(std::min(rawSegs, 4096.0f)), 20, 4096);
         float step = span / segments;
         float cosR = std::cos(rotation);
         float sinR = std::sin(rotation);
@@ -1234,8 +1308,10 @@ public:
     }
 
     void RoundRect(float x, float y, float w, float h, float r) override {
-        if (w <= 0.0f || h <= 0.0f) return;
-        float rad = std::clamp(r, 0.0f, std::min(w * 0.5f, h * 0.5f));
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+            w <= 0.0f || h <= 0.0f) return;
+        float maxRad = std::min(w * 0.5f, h * 0.5f);
+        float rad = std::isfinite(r) ? std::clamp(r, 0.0f, maxRad) : 0.0f;
         if (rad <= 1e-4f) {
             Rect(x, y, w, h);
             return;
@@ -1306,21 +1382,35 @@ public:
     void DrawImage(const PixelSurface* pSrc, float sx, float sy, float sw, float sh, float dx, float dy, float dw, float dh) override {
         if (!pSrc || pSrc->GetWidth() == 0 || pSrc->GetHeight() == 0 ||
             m_surface.GetWidth() == 0 || m_surface.GetHeight() == 0 ||
+            !std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sw) || !std::isfinite(sh) ||
+            !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dw) || !std::isfinite(dh) ||
             sw <= 0.0f || sh <= 0.0f || dw <= 0.0f || dh <= 0.0f) return;
 
         Point2D p0 = m_state.transform.TransformPoint({ dx, dy });
         Point2D p1 = m_state.transform.TransformPoint({ dx + dw, dy });
         Point2D p2 = m_state.transform.TransformPoint({ dx + dw, dy + dh });
         Point2D p3 = m_state.transform.TransformPoint({ dx, dy + dh });
+        if (!std::isfinite(p0.x) || !std::isfinite(p0.y) ||
+            !std::isfinite(p1.x) || !std::isfinite(p1.y) ||
+            !std::isfinite(p2.x) || !std::isfinite(p2.y) ||
+            !std::isfinite(p3.x) || !std::isfinite(p3.y)) return;
 
-        int minX = std::max(0, static_cast<int>(std::floor(std::min({ p0.x, p1.x, p2.x, p3.x }))));
-        int maxX = std::min(static_cast<int>(m_surface.GetWidth() - 1), static_cast<int>(std::ceil(std::max({ p0.x, p1.x, p2.x, p3.x }))));
-        int minY = std::max(0, static_cast<int>(std::floor(std::min({ p0.y, p1.y, p2.y, p3.y }))));
-        int maxY = std::min(static_cast<int>(m_surface.GetHeight() - 1), static_cast<int>(std::ceil(std::max({ p0.y, p1.y, p2.y, p3.y }))));
+        float maxWf = static_cast<float>(m_surface.GetWidth() - 1);
+        float maxHf = static_cast<float>(m_surface.GetHeight() - 1);
+        float fMinX = std::floor(std::min({ p0.x, p1.x, p2.x, p3.x }));
+        float fMaxX = std::ceil(std::max({ p0.x, p1.x, p2.x, p3.x }));
+        float fMinY = std::floor(std::min({ p0.y, p1.y, p2.y, p3.y }));
+        float fMaxY = std::ceil(std::max({ p0.y, p1.y, p2.y, p3.y }));
+        if (fMaxX < 0.0f || fMinX > maxWf || fMaxY < 0.0f || fMinY > maxHf) return;
+
+        int minX = static_cast<int>(std::clamp(fMinX, 0.0f, maxWf));
+        int maxX = static_cast<int>(std::clamp(fMaxX, 0.0f, maxWf));
+        int minY = static_cast<int>(std::clamp(fMinY, 0.0f, maxHf));
+        int maxY = static_cast<int>(std::clamp(fMaxY, 0.0f, maxHf));
 
         Matrix3x2F invTransform = Matrix3x2F::Identity();
         float det = m_state.transform.Determinant();
-        if (std::abs(det) > 1e-6f) {
+        if (std::isfinite(det) && std::abs(det) > 1e-6f) {
             float invDet = 1.0f / det;
             invTransform = Matrix3x2F{
                  m_state.transform.m22 * invDet, -m_state.transform.m12 * invDet,
@@ -1356,13 +1446,17 @@ public:
 
     ImageData GetImageData(uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) override {
         ImageData res;
+        constexpr uint64_t kMaxImageDataPixels = 64ULL * 1024 * 1024;
+        if (sw == 0 || sh == 0 || static_cast<uint64_t>(sw) > kMaxImageDataPixels / sh) {
+            return res;
+        }
         res.width = sw;
         res.height = sh;
-        res.pixels.resize(sw * sh);
+        res.pixels.resize(static_cast<size_t>(sw) * static_cast<size_t>(sh));
 
         for (uint32_t y = 0; y < sh; ++y) {
             for (uint32_t x = 0; x < sw; ++x) {
-                res.pixels[y * sw + x] = m_surface.GetPixel(sx + x, sy + y).ToRgba8();
+                res.pixels[static_cast<size_t>(y) * sw + x] = m_surface.GetPixel(sx + x, sy + y).ToRgba8();
             }
         }
         return res;

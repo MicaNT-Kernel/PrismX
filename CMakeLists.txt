@@ -40,6 +40,8 @@ else()
         # Standard 3-slot Windows COM IUnknown omits a virtual destructor by ABI contract;
         # concrete COM implementations self-delete inside Release().
         add_compile_options(-Wno-delete-non-abstract-non-virtual-dtor)
+    elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_compile_options(-Wno-delete-non-virtual-dtor)
     endif()
 endif()
 
@@ -61,12 +63,25 @@ add_executable(prismx_simd_parity_nosimd_test tests/test_prismx_simd_parity.cpp)
 target_link_libraries(prismx_simd_parity_nosimd_test PRIVATE prismx)
 target_compile_definitions(prismx_simd_parity_nosimd_test PRIVATE PRISMX_RT_NO_SIMD)
 
+add_executable(prismx_wave11_simd_parity_test tests/test_prismx_wave11_simd_parity.cpp)
+target_link_libraries(prismx_wave11_simd_parity_test PRIVATE prismx)
+
+add_executable(prismx_wave11_simd_parity_nosimd_test tests/test_prismx_wave11_simd_parity.cpp)
+target_link_libraries(prismx_wave11_simd_parity_nosimd_test PRIVATE prismx)
+target_compile_definitions(prismx_wave11_simd_parity_nosimd_test PRIVATE PRISMX_RT_NO_SIMD)
+
+add_executable(prismx_wave11_fuzz_test tests/test_prismx_wave11_fuzz.cpp)
+target_link_libraries(prismx_wave11_fuzz_test PRIVATE prismx)
+
 enable_testing()
 add_test(NAME PrismXCoreTests COMMAND prismx_tests)
 add_test(NAME PrismXFreestandingRTStandalone COMMAND prismx_rt_standalone_test)
 add_test(NAME PrismXFreestandingRTStandaloneNoSimd COMMAND prismx_rt_standalone_nosimd_test)
 add_test(NAME PrismXSimdParity COMMAND prismx_simd_parity_test)
 add_test(NAME PrismXSimdParityNoSimd COMMAND prismx_simd_parity_nosimd_test)
+add_test(NAME PrismXWave11SimdParity COMMAND prismx_wave11_simd_parity_test)
+add_test(NAME PrismXWave11SimdParityNoSimd COMMAND prismx_wave11_simd_parity_nosimd_test)
+add_test(NAME PrismXWave11HardeningFuzz COMMAND prismx_wave11_fuzz_test)
 
 # Standalone Examples
 add_executable(prismx_cube_demo examples/cube_3d_demo.cpp)
@@ -91,6 +106,9 @@ set_target_properties(
     prismx_rt_standalone_nosimd_test
     prismx_simd_parity_test
     prismx_simd_parity_nosimd_test
+    prismx_wave11_simd_parity_test
+    prismx_wave11_simd_parity_nosimd_test
+    prismx_wave11_fuzz_test
     prismx_cube_demo
     prismx_d3d12_demo
     prismx_shader_vm_demo

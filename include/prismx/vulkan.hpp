@@ -715,9 +715,13 @@ inline VkResult vkCreateDevice(
     dev->physicalDevice = physicalDevice;
 
     // Create Requested Queues
+    if (pCreateInfo->queueCreateInfoCount > 0 && !pCreateInfo->pQueueCreateInfos) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i) {
         const auto& qci = pCreateInfo->pQueueCreateInfos[i];
-        for (uint32_t q = 0; q < qci.queueCount; ++q) {
+        uint32_t qCount = std::min(qci.queueCount, 64u);
+        for (uint32_t q = 0; q < qCount; ++q) {
             auto qObj = std::make_unique<VkQueue_T>();
             qObj->parentDevice = dev.get();
             qObj->familyIndex = qci.queueFamilyIndex;
@@ -868,19 +872,29 @@ inline VkResult vkCreateSwapchainKHR(
 ) noexcept {
     if (!device || !pCreateInfo || !pSwapchain) return VK_ERROR_INITIALIZATION_FAILED;
 
+    uint32_t width = pCreateInfo->imageExtent.width ? pCreateInfo->imageExtent.width : 1280u;
+    uint32_t height = pCreateInfo->imageExtent.height ? pCreateInfo->imageExtent.height : 720u;
+    uint32_t imageCount = std::clamp(pCreateInfo->minImageCount, 2u, 16u);
+    constexpr uint64_t kMaxSwapchainPixels = 32ULL * 1024 * 1024;
+    if (static_cast<uint64_t>(width) > kMaxSwapchainPixels ||
+        static_cast<uint64_t>(height) > kMaxSwapchainPixels / width) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
     auto sc = std::make_unique<SwapchainObject>();
     uint64_t scId = device->nextSwapchainId.fetch_add(1, std::memory_order_relaxed);
     sc->swapchainId = scId;
-    sc->width = pCreateInfo->imageExtent.width ? pCreateInfo->imageExtent.width : 1280;
-    sc->height = pCreateInfo->imageExtent.height ? pCreateInfo->imageExtent.height : 720;
+    sc->width = width;
+    sc->height = height;
     sc->format = pCreateInfo->imageFormat;
-    sc->imageCount = std::max(2u, pCreateInfo->minImageCount);
+    sc->imageCount = imageCount;
     sc->currentImageIndex = 0;
 
     // Allocate backbuffers
     sc->backbuffers.resize(sc->imageCount);
+    const size_t pixelCount = static_cast<size_t>(sc->width) * static_cast<size_t>(sc->height);
     for (auto& buf : sc->backbuffers) {
-        buf.resize(sc->width * sc->height, 0xFF000000); // 32-bpp BGRA Black
+        buf.resize(pixelCount, 0xFF000000); // 32-bpp BGRA Black
     }
 
     device->swapchains[scId] = std::move(sc);
@@ -941,7 +955,10 @@ inline VkResult vkQueuePresentKHR(
     VkQueue queue,
     const VkPresentInfoKHR* pPresentInfo
 ) noexcept {
-    if (!queue || !pPresentInfo || pPresentInfo->swapchainCount == 0) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!queue || !pPresentInfo || pPresentInfo->swapchainCount == 0 ||
+        !pPresentInfo->pSwapchains || !pPresentInfo->pImageIndices) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     VkDevice dev = queue->parentDevice;
     if (!dev) return VK_ERROR_INITIALIZATION_FAILED;
@@ -950,8 +967,11 @@ inline VkResult vkQueuePresentKHR(
         VkSwapchainKHR scId = pPresentInfo->pSwapchains[i];
         uint32_t imgIdx = pPresentInfo->pImageIndices[i];
         auto it = dev->swapchains.find(scId);
-        if (it != dev->swapchains.end()) {
+        if (it != dev->swapchains.end() && it->second->imageCount > 0) {
             it->second->currentImageIndex = (imgIdx + 1) % it->second->imageCount;
+            if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_SUCCESS;
+        } else {
+            if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
         }
     }
 

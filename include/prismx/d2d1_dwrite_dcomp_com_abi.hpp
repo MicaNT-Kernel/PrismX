@@ -195,7 +195,7 @@ class PrismDWriteTextFormatImpl final : public IDWriteTextFormat {
     std::atomic<uint32_t> ref_count_{1};
     float font_size_ = 16.0f;
 public:
-    explicit PrismDWriteTextFormatImpl(float sz) : font_size_(sz > 0.0f ? sz : 16.0f) {}
+    explicit PrismDWriteTextFormatImpl(float sz) : font_size_((std::isfinite(sz) && sz > 0.0f) ? sz : 16.0f) {}
     int32_t QueryInterface(const IID& riid, void** ppvObject) override {
         if (!ppvObject) return E_POINTER;
         if (riid == IID_IUnknown || riid == OFFICIAL_IID_IDWriteTextFormat) {
@@ -508,6 +508,10 @@ inline HRESULT D2D1CreateDeviceContext(IDXGISurface* dxgiSurface,
 inline void D2D1MakeRotateMatrix(float angle, D2D1_POINT_2F center,
                                  D2D1_MATRIX_3X2_F* matrix) {
     if (!matrix) return;
+    if (!std::isfinite(angle) || !std::isfinite(center.x) || !std::isfinite(center.y)) {
+        *matrix = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        return;
+    }
     float rad = angle * (3.14159265358979323846f / 180.0f);
     float c = std::cos(rad);
     float s = std::sin(rad);
@@ -521,22 +525,34 @@ inline void D2D1MakeRotateMatrix(float angle, D2D1_POINT_2F center,
 
 inline int32_t D2D1IsMatrixInvertible(const D2D1_MATRIX_3X2_F* matrix) {
     if (!matrix) return 0;
+    if (!std::isfinite(matrix->m11) || !std::isfinite(matrix->m12) ||
+        !std::isfinite(matrix->m21) || !std::isfinite(matrix->m22) ||
+        !std::isfinite(matrix->dx)  || !std::isfinite(matrix->dy)) {
+        return 0;
+    }
     float det = matrix->m11 * matrix->m22 - matrix->m12 * matrix->m21;
-    return (std::fabs(det) > 1e-6f) ? 1 : 0;
+    return (std::isfinite(det) && std::fabs(det) > 1e-6f) ? 1 : 0;
 }
 
 inline int32_t D2D1InvertMatrix(D2D1_MATRIX_3X2_F* matrix) {
-    if (!matrix) return 0;
+    if (!D2D1IsMatrixInvertible(matrix)) return 0;
     float det = matrix->m11 * matrix->m22 - matrix->m12 * matrix->m21;
-    if (std::fabs(det) <= 1e-6f) return 0;
     float inv_det = 1.0f / det;
+    if (!std::isfinite(inv_det)) return 0;
     D2D1_MATRIX_3X2_F src = *matrix;
-    matrix->m11 =  src.m22 * inv_det;
-    matrix->m12 = -src.m12 * inv_det;
-    matrix->m21 = -src.m21 * inv_det;
-    matrix->m22 =  src.m11 * inv_det;
-    matrix->dx  = (src.m21 * src.dy - src.m22 * src.dx) * inv_det;
-    matrix->dy  = (src.m12 * src.dx - src.m11 * src.dy) * inv_det;
+    D2D1_MATRIX_3X2_F dst{};
+    dst.m11 =  src.m22 * inv_det;
+    dst.m12 = -src.m12 * inv_det;
+    dst.m21 = -src.m21 * inv_det;
+    dst.m22 =  src.m11 * inv_det;
+    dst.dx  = (src.m21 * src.dy - src.m22 * src.dx) * inv_det;
+    dst.dy  = (src.m12 * src.dx - src.m11 * src.dy) * inv_det;
+    if (!std::isfinite(dst.m11) || !std::isfinite(dst.m12) ||
+        !std::isfinite(dst.m21) || !std::isfinite(dst.m22) ||
+        !std::isfinite(dst.dx)  || !std::isfinite(dst.dy)) {
+        return 0;
+    }
+    *matrix = dst;
     return 1;
 }
 

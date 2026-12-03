@@ -37,8 +37,17 @@ struct Vector2 {
     float Dot(const Vector2& o) const noexcept { return x * o.x + y * o.y; }
 
     Vector2 Normalized() const noexcept {
-        float len = Length();
-        return (len > 0.00001f) ? (*this / len) : Vector2{0.0f, 0.0f};
+        if (!std::isfinite(x) || !std::isfinite(y)) return {0.0f, 0.0f};
+        float lenSq = LengthSquared();
+        if (!std::isfinite(lenSq)) {
+            float m = std::max(std::abs(x), std::abs(y));
+            if (!(m > 0.0f)) return {0.0f, 0.0f};
+            Vector2 s{x / m, y / m};
+            float sl = s.Length();
+            return (std::isfinite(sl) && sl > 0.00001f) ? (s / sl) : Vector2{0.0f, 0.0f};
+        }
+        float len = std::sqrt(lenSq);
+        return (std::isfinite(len) && len > 0.00001f) ? (*this / len) : Vector2{0.0f, 0.0f};
     }
 
     constexpr bool operator==(const Vector2& o) const noexcept {
@@ -86,8 +95,17 @@ struct Vector3 {
     }
 
     Vector3 Normalized() const noexcept {
-        float len = Length();
-        return (len > 0.00001f) ? (*this / len) : Vector3{0.0f, 0.0f, 0.0f};
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return {0.0f, 0.0f, 0.0f};
+        float lenSq = LengthSquared();
+        if (!std::isfinite(lenSq)) {
+            float m = std::max({std::abs(x), std::abs(y), std::abs(z)});
+            if (!(m > 0.0f)) return {0.0f, 0.0f, 0.0f};
+            Vector3 s{x / m, y / m, z / m};
+            float sl = s.Length();
+            return (std::isfinite(sl) && sl > 0.00001f) ? (s / sl) : Vector3{0.0f, 0.0f, 0.0f};
+        }
+        float len = std::sqrt(lenSq);
+        return (std::isfinite(len) && len > 0.00001f) ? (*this / len) : Vector3{0.0f, 0.0f, 0.0f};
     }
 
     static Vector3 Lerp(const Vector3& a, const Vector3& b, float t) noexcept {
@@ -255,15 +273,29 @@ struct Matrix {
      * @brief Creates a Left-Handed Perspective Field of View Matrix.
      */
     static Matrix CreatePerspectiveFovLH(float fovY, float aspectRatio, float nearZ, float farZ) noexcept {
-        float yScale = 1.0f / std::tan(fovY * 0.5f);
+        if (!std::isfinite(fovY) || !std::isfinite(aspectRatio) ||
+            !std::isfinite(nearZ) || !std::isfinite(farZ) ||
+            fovY <= 1e-5f || fovY >= 3.14159f ||
+            aspectRatio <= 1e-6f || nearZ <= 0.0f || farZ <= nearZ) {
+            return Identity();
+        }
+        float t = std::tan(fovY * 0.5f);
+        if (!std::isfinite(t) || std::abs(t) < 1e-6f) {
+            return Identity();
+        }
+        float yScale = 1.0f / t;
         float xScale = yScale / aspectRatio;
+        float range = farZ - nearZ;
+        if (!std::isfinite(xScale) || !std::isfinite(yScale) || !(range > 1e-6f)) {
+            return Identity();
+        }
 
         Matrix r = Zero();
         r.m[0][0] = xScale;
         r.m[1][1] = yScale;
-        r.m[2][2] = farZ / (farZ - nearZ);
+        r.m[2][2] = farZ / range;
         r.m[2][3] = 1.0f;
-        r.m[3][2] = (-nearZ * farZ) / (farZ - nearZ);
+        r.m[3][2] = (-nearZ * farZ) / range;
         return r;
     }
 
@@ -303,7 +335,7 @@ struct Matrix {
 
     Vector3 TransformCoord(const Vector3& v) const noexcept {
         Vector4 res = Transform(Vector4(v, 1.0f));
-        if (std::abs(res.w) > 0.00001f) {
+        if (std::isfinite(res.w) && std::abs(res.w) > 0.00001f) {
             return { res.x / res.w, res.y / res.w, res.z / res.w };
         }
         return { res.x, res.y, res.z };
@@ -334,10 +366,15 @@ struct Color {
     constexpr Color(float r_, float g_, float b_, float a_ = 1.0f) : r(r_), g(g_), b(b_), a(a_) {}
 
     uint32_t ToBgra8888() const noexcept {
-        uint32_t ur = static_cast<uint32_t>(std::clamp(r * 255.0f, 0.0f, 255.0f));
-        uint32_t ug = static_cast<uint32_t>(std::clamp(g * 255.0f, 0.0f, 255.0f));
-        uint32_t ub = static_cast<uint32_t>(std::clamp(b * 255.0f, 0.0f, 255.0f));
-        uint32_t ua = static_cast<uint32_t>(std::clamp(a * 255.0f, 0.0f, 255.0f));
+        auto toU8 = [](float v) noexcept -> uint32_t {
+            if (!std::isfinite(v) || v <= 0.0f) return 0u;
+            if (v >= 1.0f) return 255u;
+            return static_cast<uint32_t>(std::clamp(v * 255.0f, 0.0f, 255.0f));
+        };
+        uint32_t ur = toU8(r);
+        uint32_t ug = toU8(g);
+        uint32_t ub = toU8(b);
+        uint32_t ua = toU8(a);
         return (ua << 24) | (ur << 16) | (ug << 8) | ub;
     }
 };

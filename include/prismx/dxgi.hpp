@@ -320,14 +320,22 @@ private:
 
 public:
     PrismXSurfaceImpl(uint32_t width, uint32_t height, DXGI_FORMAT format) {
+        constexpr uint64_t kMaxSurfaceBytes = 256ULL * 1024 * 1024;
+        uint64_t pitch64 = static_cast<uint64_t>(width) * 4ULL;
+        uint64_t totalBytes = (height > 0 && pitch64 <= kMaxSurfaceBytes / height) ? (pitch64 * height) : 0ULL;
+        if (totalBytes == 0ULL && (width > 0 && height > 0)) {
+            width = 0;
+            height = 0;
+            pitch64 = 0;
+        }
         m_desc.Width = width;
         m_desc.Height = height;
         m_desc.Format = format;
         m_desc.RefreshRate = { 60, 1 };
         m_desc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
         m_desc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
-        m_pitch = width * 4;
-        m_pixelData.resize(static_cast<size_t>(m_pitch) * height, 0);
+        m_pitch = static_cast<uint32_t>(pitch64);
+        m_pixelData.resize(static_cast<size_t>(totalBytes), 0);
     }
 
     uint8_t* GetRawData() noexcept { return m_pixelData.data(); }
@@ -567,7 +575,8 @@ private:
 public:
     PrismXSwapChainImpl(const DXGI_SWAP_CHAIN_DESC& desc, std::function<void(const uint8_t*, uint32_t, uint32_t, uint32_t)> callback = nullptr)
         : m_desc(desc), m_presentCallback(callback) {
-        uint32_t bufferCount = (desc.BufferCount == 0) ? 1 : desc.BufferCount;
+        uint32_t bufferCount = (desc.BufferCount == 0) ? 1u : (std::min)(desc.BufferCount, 16u);
+        m_desc.BufferCount = bufferCount;
         for (uint32_t i = 0; i < bufferCount; ++i) {
             m_backBuffers.push_back(new PrismXSurfaceImpl(desc.BufferDesc.Width, desc.BufferDesc.Height, desc.BufferDesc.Format));
         }
@@ -655,7 +664,8 @@ public:
         for (auto* buf : m_backBuffers) buf->Release();
         m_backBuffers.clear();
 
-        m_desc.BufferCount = (BufferCount == 0) ? m_desc.BufferCount : BufferCount;
+        uint32_t newCount = (BufferCount == 0) ? m_desc.BufferCount : BufferCount;
+        m_desc.BufferCount = (newCount == 0) ? 1u : (std::min)(newCount, 16u);
         m_desc.BufferDesc.Width = (Width == 0) ? m_desc.BufferDesc.Width : Width;
         m_desc.BufferDesc.Height = (Height == 0) ? m_desc.BufferDesc.Height : Height;
         if (NewFormat != DXGI_FORMAT_UNKNOWN) m_desc.BufferDesc.Format = NewFormat;

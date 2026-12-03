@@ -65,6 +65,14 @@ int verifyFreestandingRuntime() noexcept {
     mica.tintBGRA = rt::packRGBA(32u, 32u, 48u, 96u);
     rt::applyMicaBackdropBlur(surface, surface.bounds(), mica, scratch, kW);
 
+    // 2b. Wave-11 SSE2 freestanding primitives: blitRgba32, blurRectBox, fillRoundedRectAlpha
+    std::uint32_t spritePixels[8u * 8u]{};
+    rt::Surface32 sprite{ spritePixels, 8u, 8u, 8u };
+    sprite.clear(rt::packRGBA(220u, 80u, 40u, 160u));
+    rt::blitRgba32(surface, 10, 10, sprite, nullptr, nullptr, 200u, rt::AlphaMode::Straight);
+    rt::blurRectBox(surface, rt::RectI{ 4, 4, 24, 24 }, 3u, 1u, scratch, kW);
+    rt::fillRoundedRectAlpha(surface, 6, 6, 20, 20, 4.0f, rt::packRGBA(50u, 180u, 120u, 180u));
+
     // 3. Stack-owned 3D rasterizer + Z-buffer + near-plane clipping (zero heap)
     float depth[kW * kH]{};
     surface.clear(rt::packRGBA(0u, 0u, 0u, 255u));

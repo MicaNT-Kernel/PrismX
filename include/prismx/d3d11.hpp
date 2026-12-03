@@ -550,9 +550,24 @@ public:
 
     Prism3DTexture2DImpl(ID3D11Device* pDev, const D3D11_TEXTURE2D_DESC& desc, const void* initData)
         : m_pDevice(pDev), m_desc(desc), m_bpp(GetFormatBytesPerPixel(desc.Format)) {
-        size_t pixelCount = static_cast<size_t>(desc.Width) * desc.Height;
+        constexpr uint64_t kMaxTexBytes = 256ULL * 1024 * 1024;
+        uint64_t pixelCount64 = 0;
+        if (desc.Width > 0 && desc.Height > 0 &&
+            static_cast<uint64_t>(desc.Width) <= kMaxTexBytes / m_bpp &&
+            static_cast<uint64_t>(desc.Height) <= kMaxTexBytes / (static_cast<uint64_t>(desc.Width) * m_bpp)) {
+            pixelCount64 = static_cast<uint64_t>(desc.Width) * desc.Height;
+        } else if (desc.Width > 0 && desc.Height > 0) {
+            m_desc.Width = 0;
+            m_desc.Height = 0;
+        }
+        size_t pixelCount = static_cast<size_t>(pixelCount64);
         m_rawBytes.resize(pixelCount * m_bpp, 0xFF);
         m_pixels.resize(pixelCount, 0xFFFFFFFF);
+        auto floatToU8Safe = [](float v) noexcept -> uint8_t {
+            if (!std::isfinite(v) || v <= 0.0f) return 0u;
+            if (v >= 1.0f) return 255u;
+            return static_cast<uint8_t>(std::clamp(v * 255.0f, 0.0f, 255.0f));
+        };
         if (initData && pixelCount > 0) {
             std::memcpy(m_rawBytes.data(), initData, pixelCount * m_bpp);
             if (m_bpp == 4) {
@@ -566,18 +581,18 @@ public:
             } else if (m_bpp == 16 && desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
                 const auto* srcF = reinterpret_cast<const float*>(m_rawBytes.data());
                 for (size_t i = 0; i < pixelCount; ++i) {
-                    uint8_t r = static_cast<uint8_t>(std::clamp(srcF[i * 4 + 0], 0.0f, 1.0f) * 255.0f);
-                    uint8_t g = static_cast<uint8_t>(std::clamp(srcF[i * 4 + 1], 0.0f, 1.0f) * 255.0f);
-                    uint8_t b = static_cast<uint8_t>(std::clamp(srcF[i * 4 + 2], 0.0f, 1.0f) * 255.0f);
-                    uint8_t a = static_cast<uint8_t>(std::clamp(srcF[i * 4 + 3], 0.0f, 1.0f) * 255.0f);
+                    uint8_t r = floatToU8Safe(srcF[i * 4 + 0]);
+                    uint8_t g = floatToU8Safe(srcF[i * 4 + 1]);
+                    uint8_t b = floatToU8Safe(srcF[i * 4 + 2]);
+                    uint8_t a = floatToU8Safe(srcF[i * 4 + 3]);
                     m_pixels[i] = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
                 }
             } else if (m_bpp == 12 && desc.Format == DXGI_FORMAT_R32G32B32_FLOAT) {
                 const auto* srcF = reinterpret_cast<const float*>(m_rawBytes.data());
                 for (size_t i = 0; i < pixelCount; ++i) {
-                    uint8_t r = static_cast<uint8_t>(std::clamp(srcF[i * 3 + 0], 0.0f, 1.0f) * 255.0f);
-                    uint8_t g = static_cast<uint8_t>(std::clamp(srcF[i * 3 + 1], 0.0f, 1.0f) * 255.0f);
-                    uint8_t b = static_cast<uint8_t>(std::clamp(srcF[i * 3 + 2], 0.0f, 1.0f) * 255.0f);
+                    uint8_t r = floatToU8Safe(srcF[i * 3 + 0]);
+                    uint8_t g = floatToU8Safe(srcF[i * 3 + 1]);
+                    uint8_t b = floatToU8Safe(srcF[i * 3 + 2]);
                     m_pixels[i] = 0xFF000000u | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
                 }
             } else if (m_bpp == 8) {
@@ -603,11 +618,17 @@ public:
     uint32_t GetHeight() const { return m_desc.Height; }
 
     uint32_t Sample(float u, float v) const {
-        if (m_pixels.empty()) return 0xFFFFFFFF;
+        if (m_pixels.empty() || m_desc.Width == 0 || m_desc.Height == 0) return 0xFFFFFFFF;
+        if (!std::isfinite(u)) u = 0.0f;
+        if (!std::isfinite(v)) v = 0.0f;
         u = u - std::floor(u); // Wrap
         v = v - std::floor(v);
-        int x = std::clamp(static_cast<int>(u * m_desc.Width), 0, static_cast<int>(m_desc.Width) - 1);
-        int y = std::clamp(static_cast<int>(v * m_desc.Height), 0, static_cast<int>(m_desc.Height) - 1);
+        if (!std::isfinite(u) || u < 0.0f) u = 0.0f;
+        if (!std::isfinite(v) || v < 0.0f) v = 0.0f;
+        float fx = std::clamp(u * static_cast<float>(m_desc.Width), 0.0f, static_cast<float>(m_desc.Width - 1));
+        float fy = std::clamp(v * static_cast<float>(m_desc.Height), 0.0f, static_cast<float>(m_desc.Height - 1));
+        uint32_t x = static_cast<uint32_t>(fx);
+        uint32_t y = static_cast<uint32_t>(fy);
         return m_pixels[static_cast<size_t>(y) * m_desc.Width + x];
     }
 
@@ -960,7 +981,15 @@ private:
 public:
     Prism3DDepthStencilViewImpl(ID3D11Device* pDev, uint32_t width, uint32_t height)
         : m_pDevice(pDev), m_width(width), m_height(height) {
-        m_depthBuffer.resize(static_cast<size_t>(width) * height, 1.0f);
+        constexpr uint64_t kMaxDsvPixels = 64ULL * 1024 * 1024;
+        uint64_t count = (width > 0 && height <= kMaxDsvPixels / width)
+            ? (static_cast<uint64_t>(width) * height)
+            : 0ULL;
+        if (count == 0ULL) {
+            m_width = 0;
+            m_height = 0;
+        }
+        m_depthBuffer.resize(static_cast<size_t>(count), 1.0f);
     }
 
     float* GetDepthData() { return m_depthBuffer.data(); }
@@ -1267,19 +1296,26 @@ public:
     }
 
     void ClearRenderTargetView(ID3D11RenderTargetView* pRenderTargetView, const float ColorRGBA[4]) override {
+        if (!ColorRGBA) return;
         auto* rtv = static_cast<Prism3DRenderTargetViewImpl*>(pRenderTargetView);
         if (!rtv || !rtv->GetSurface()) return;
 
         auto* surface = rtv->GetSurface();
         uint8_t* pixels = surface->GetRawData();
         size_t size = surface->GetDataSize();
+        if (!pixels || size < 4) return;
 
+        auto floatToU8Safe = [](float v) noexcept -> uint8_t {
+            if (!std::isfinite(v) || v <= 0.0f) return 0u;
+            if (v >= 1.0f) return 255u;
+            return static_cast<uint8_t>(std::clamp(v * 255.0f, 0.0f, 255.0f));
+        };
         // 32-bpp BGRA byte packing
-        uint8_t b = static_cast<uint8_t>(std::clamp(ColorRGBA[2] * 255.0f, 0.0f, 255.0f));
-        uint8_t g = static_cast<uint8_t>(std::clamp(ColorRGBA[1] * 255.0f, 0.0f, 255.0f));
-        uint8_t r = static_cast<uint8_t>(std::clamp(ColorRGBA[0] * 255.0f, 0.0f, 255.0f));
-        uint8_t a = static_cast<uint8_t>(std::clamp(ColorRGBA[3] * 255.0f, 0.0f, 255.0f));
-        uint32_t pixel32 = (a << 24) | (r << 16) | (g << 8) | b;
+        uint8_t b = floatToU8Safe(ColorRGBA[2]);
+        uint8_t g = floatToU8Safe(ColorRGBA[1]);
+        uint8_t r = floatToU8Safe(ColorRGBA[0]);
+        uint8_t a = floatToU8Safe(ColorRGBA[3]);
+        uint32_t pixel32 = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
 
         uint32_t* p32 = reinterpret_cast<uint32_t*>(pixels);
         size_t count = size / 4;
@@ -1377,6 +1413,7 @@ private:
                 nx = 0.0f;
             }
             nz = z0 + (z1 - z0) * t;
+            if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) return;
             if (out == out0) {
                 fx0 = nx; fy0 = ny; z0 = nz;
                 out0 = ComputeLineOutCode(fx0, fy0, maxX, maxY);
@@ -1386,6 +1423,7 @@ private:
             }
         }
         if ((out0 | out1) != 0) return;
+        if (!std::isfinite(fx0) || !std::isfinite(fy0) || !std::isfinite(fx1) || !std::isfinite(fy1)) return;
 
         int x0 = std::clamp(static_cast<int>(std::lround(fx0)), 0, static_cast<int>(width - 1));
         int y0 = std::clamp(static_cast<int>(std::lround(fy0)), 0, static_cast<int>(height - 1));
@@ -1513,6 +1551,13 @@ private:
         float ndcX1 = pos1.x * invW1, ndcY1 = pos1.y * invW1, ndcZ1 = pos1.z * invW1;
         float ndcX2 = pos2.x * invW2, ndcY2 = pos2.y * invW2, ndcZ2 = pos2.z * invW2;
 
+        // Viewport Guard (reject degenerate 0, negative, or non-finite viewports)
+        if (!std::isfinite(m_viewport.TopLeftX) || !std::isfinite(m_viewport.TopLeftY) ||
+            !std::isfinite(m_viewport.Width) || !std::isfinite(m_viewport.Height) ||
+            m_viewport.Width <= 0.0f || m_viewport.Height <= 0.0f) {
+            return;
+        }
+
         // Viewport Transform to Screen Coordinates
         float sx0 = (ndcX0 + 1.0f) * 0.5f * m_viewport.Width + m_viewport.TopLeftX;
         float sy0 = (1.0f - ndcY0) * 0.5f * m_viewport.Height + m_viewport.TopLeftY;
@@ -1529,7 +1574,7 @@ private:
 
         // Backface Culling (Determinant of 2D projected winding)
         float denom = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
-        if (std::abs(denom) < 1e-6f) return; // Degenerate triangle
+        if (!std::isfinite(denom) || std::abs(denom) < 1e-6f) return; // Degenerate triangle
 
         D3D11_CULL_MODE cull = D3D11_CULL_NONE;
         bool frontCCW = false;
@@ -1570,6 +1615,7 @@ private:
         int maxY = static_cast<int>(fMaxY);
 
         float invDenom = 1.0f / denom;
+        if (!std::isfinite(invDenom)) return;
 
         // Texture sampler setup
         Prism3DTexture2DImpl* tex = nullptr;
@@ -1594,6 +1640,7 @@ private:
 
                     // Interpolate depth (bounds-checked against DSV dimensions)
                     float z = w0 * ndcZ0 + w1 * ndcZ1 + w2 * ndcZ2;
+                    if (!std::isfinite(z)) continue;
                     if (depthBuffer && static_cast<uint32_t>(x) < dsvWidth && static_cast<uint32_t>(y) < dsvHeight) {
                         size_t dIdx = static_cast<size_t>(y) * dsvWidth + x;
                         if (z > depthBuffer[dIdx]) continue;
@@ -1606,7 +1653,7 @@ private:
                     float pw2 = w2 * invW2;
                     float pwSum = pw0 + pw1 + pw2;
                     float bw0 = w0, bw1 = w1, bw2 = w2;
-                    if (pwSum > 1e-8f) {
+                    if (std::isfinite(pwSum) && pwSum > 1e-8f) {
                         float invPwSum = 1.0f / pwSum;
                         bw0 = pw0 * invPwSum;
                         bw1 = pw1 * invPwSum;
@@ -1631,10 +1678,15 @@ private:
                         r *= tr; g *= tg; b *= tb; a *= ta;
                     }
 
-                    uint8_t uR = static_cast<uint8_t>(std::clamp(r * 255.0f, 0.0f, 255.0f));
-                    uint8_t uG = static_cast<uint8_t>(std::clamp(g * 255.0f, 0.0f, 255.0f));
-                    uint8_t uB = static_cast<uint8_t>(std::clamp(b * 255.0f, 0.0f, 255.0f));
-                    uint8_t uA = static_cast<uint8_t>(std::clamp(a * 255.0f, 0.0f, 255.0f));
+                    auto floatToU8Safe = [](float val) noexcept -> uint8_t {
+                        if (!std::isfinite(val) || val <= 0.0f) return 0u;
+                        if (val >= 1.0f) return 255u;
+                        return static_cast<uint8_t>(std::clamp(val * 255.0f, 0.0f, 255.0f));
+                    };
+                    uint8_t uR = floatToU8Safe(r);
+                    uint8_t uG = floatToU8Safe(g);
+                    uint8_t uB = floatToU8Safe(b);
+                    uint8_t uA = floatToU8Safe(a);
 
                     if (blendEnabled && uA < 255) {
                         uint32_t dst = targetPixels[pixelIndex];
@@ -1657,9 +1709,16 @@ private:
 
 public:
     void Draw(uint32_t VertexCount, uint32_t StartVertexLocation) override {
+        if (!m_currentVB || m_currentVBStride < sizeof(VertexPositionColor)) return;
+        size_t vbSize = m_currentVB->GetSize();
+        if (m_currentVBOffset >= vbSize) return;
+        size_t maxVerts = (vbSize - m_currentVBOffset) / m_currentVBStride;
+        if (StartVertexLocation >= maxVerts) return;
+        size_t availVerts = maxVerts - StartVertexLocation;
+        size_t clampedVerts = std::min<size_t>(VertexCount, availVerts);
         if (m_topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
-            uint32_t numTriangles = VertexCount / 3;
-            for (uint32_t t = 0; t < numTriangles; ++t) {
+            size_t numTriangles = clampedVerts / 3;
+            for (size_t t = 0; t < numTriangles; ++t) {
                 uint64_t vBase = static_cast<uint64_t>(StartVertexLocation) + static_cast<uint64_t>(t) * 3;
                 if (vBase + 2 > UINT32_MAX) break;
                 uint32_t vIdx = static_cast<uint32_t>(vBase);
@@ -1900,7 +1959,8 @@ inline int32_t D3D11CreateDeviceAndSwapChain(
     D3D_FEATURE_LEVEL* pFeatureLevel,
     ID3D11DeviceContext** ppImmediateContext
 ) {
-    int32_t hr = D3D11CreateDevice(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
+    ID3D11Device* localDevice = nullptr;
+    int32_t hr = D3D11CreateDevice(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, &localDevice, pFeatureLevel, ppImmediateContext);
     if (hr != 0) return hr;
 
     if (pSwapChainDesc && ppSwapChain) {
@@ -1908,9 +1968,14 @@ inline int32_t D3D11CreateDeviceAndSwapChain(
         CreateDXGIFactory1(IID_IDXGIFactory1, reinterpret_cast<void**>(&factory));
         if (factory) {
             DXGI_SWAP_CHAIN_DESC descCopy = *pSwapChainDesc;
-            factory->CreateSwapChain(*ppDevice, &descCopy, ppSwapChain);
+            factory->CreateSwapChain(localDevice, &descCopy, ppSwapChain);
             factory->Release();
         }
+    }
+    if (ppDevice) {
+        *ppDevice = localDevice;
+    } else if (localDevice) {
+        localDevice->Release();
     }
     return 0; // S_OK
 }

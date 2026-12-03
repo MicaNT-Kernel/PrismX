@@ -64,8 +64,11 @@ struct Vector3 {
     }
 
     [[nodiscard]] Vector3 normalize() const noexcept {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            return {0.0f, 0.0f, 1.0f};
+        }
         float len = length();
-        if (len < 1e-6f) return {0.0f, 0.0f, 1.0f};
+        if (!std::isfinite(len) || len < 1e-6f) return {0.0f, 0.0f, 1.0f};
         return {x / len, y / len, z / len};
     }
 
@@ -174,14 +177,25 @@ public:
     DirectCompositionClothSimulationEffect() = default;
 
     int32_t SetParameters(const ClothParameters& params) noexcept override {
+        auto finiteOr = [](float v, float fallback) noexcept -> float {
+            return std::isfinite(v) ? v : fallback;
+        };
+        auto finiteVec = [](const Vector3& v, const Vector3& fallback) noexcept -> Vector3 {
+            return (std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z)) ? v : fallback;
+        };
         m_params = params;
         m_params.gridWidth = std::clamp(m_params.gridWidth, 4u, 64u);
         m_params.gridHeight = std::clamp(m_params.gridHeight, 4u, 64u);
-        m_params.spacingM = std::max(0.005f, m_params.spacingM);
-        m_params.particleMassKg = std::max(0.001f, m_params.particleMassKg);
+        m_params.spacingM = std::clamp(finiteOr(m_params.spacingM, 0.04f), 0.005f, 10.0f);
+        m_params.particleMassKg = std::clamp(finiteOr(m_params.particleMassKg, 0.02f), 0.001f, 1000.0f);
         m_params.solverIterations = std::clamp(m_params.solverIterations, 1u, 16u);
-        m_params.damping = std::clamp(m_params.damping, 0.0f, 1.0f);
-        m_params.obstacleRadiusM = std::max(0.01f, m_params.obstacleRadiusM);
+        m_params.stretchCompliance = std::clamp(finiteOr(m_params.stretchCompliance, 0.0f), 0.0f, 1.0f);
+        m_params.damping = std::clamp(finiteOr(m_params.damping, 0.02f), 0.0f, 1.0f);
+        m_params.airDensityKgPerM3 = std::clamp(finiteOr(m_params.airDensityKgPerM3, 1.225f), 0.0f, 100.0f);
+        m_params.obstacleRadiusM = std::clamp(finiteOr(m_params.obstacleRadiusM, 0.10f), 0.01f, 100.0f);
+        m_params.gravity = finiteVec(m_params.gravity, {0.0f, 0.0f, -9.8f});
+        m_params.windVelocity = finiteVec(m_params.windVelocity, {0.0f, 0.0f, 0.0f});
+        m_params.obstacleCenter = finiteVec(m_params.obstacleCenter, {0.18f, 0.0f, -0.20f});
         return S_OK;
     }
 
@@ -223,6 +237,7 @@ public:
     }
 
     int32_t ResetState() noexcept override {
+        if (!m_effect) return E_POINTER;
         ClothParameters p{};
         m_effect->GetParameters(&p);
 
@@ -291,16 +306,28 @@ public:
     }
 
     int32_t ApplyWindImpulse(const Vector3& windVector) noexcept override {
+        if (!std::isfinite(windVector.x) || !std::isfinite(windVector.y) || !std::isfinite(windVector.z)) {
+            return E_INVALIDARG;
+        }
+        Vector3 clamped{
+            std::clamp(windVector.x, -1e4f, 1e4f),
+            std::clamp(windVector.y, -1e4f, 1e4f),
+            std::clamp(windVector.z, -1e4f, 1e4f)
+        };
         for (auto& particle : m_particles) {
             if (!particle.isPinned && particle.invMass > 0.0f) {
-                particle.velocity = particle.velocity + windVector;
+                particle.velocity = particle.velocity + clamped;
             }
         }
         return S_OK;
     }
 
     int32_t StepSimulation(float dtSec) noexcept override {
-        if (dtSec <= 0.0f) return E_INVALIDARG;
+        if (!m_effect) return E_POINTER;
+        if (!std::isfinite(dtSec) || dtSec <= 0.0f) return E_INVALIDARG;
+        if (m_particles.empty()) return S_OK;
+
+        const float clampedDt = std::clamp(dtSec, 1e-5f, 0.05f);
 
         ClothParameters p{};
         m_effect->GetParameters(&p);
@@ -315,9 +342,12 @@ public:
             Vector3 relWind = p.windVelocity - pt.velocity;
             Vector3 aeroForce = relWind * (0.5f * p.airDensityKgPerM3 * 0.005f);
 
-            pt.velocity = (pt.velocity + (p.gravity + aeroForce) * dtSec) * damp;
+            pt.velocity = (pt.velocity + (p.gravity + aeroForce) * clampedDt) * damp;
+            pt.velocity.x = std::isfinite(pt.velocity.x) ? std::clamp(pt.velocity.x, -1e4f, 1e4f) : 0.0f;
+            pt.velocity.y = std::isfinite(pt.velocity.y) ? std::clamp(pt.velocity.y, -1e4f, 1e4f) : 0.0f;
+            pt.velocity.z = std::isfinite(pt.velocity.z) ? std::clamp(pt.velocity.z, -1e4f, 1e4f) : 0.0f;
             pt.prevPosition = pt.position;
-            pt.position = pt.position + (pt.velocity * dtSec);
+            pt.position = pt.position + (pt.velocity * clampedDt);
         }
 
         // 2. Position-Based Dynamics (PBD) Constraint Projections
@@ -333,7 +363,7 @@ public:
 
                 Vector3 delta = p1.position - p2.position;
                 float currentLen = delta.length();
-                if (currentLen < 1e-6f) continue;
+                if (!std::isfinite(currentLen) || currentLen < 1e-6f) continue;
 
                 float diff = (currentLen - c.restLength) / currentLen;
                 Vector3 corr = delta * diff;
@@ -350,7 +380,7 @@ public:
                 if (pt.isPinned) continue;
                 Vector3 diff = pt.position - p.obstacleCenter;
                 float dist = diff.length();
-                if (dist < rObstacle) {
+                if (std::isfinite(dist) && dist < rObstacle) {
                     Vector3 normal = diff.normalize();
                     pt.position = p.obstacleCenter + (normal * rObstacle);
                     m_metrics.totalObstacleCollisions++;
@@ -360,7 +390,7 @@ public:
 
         // 4. Velocity update from corrected positions & Normal accumulation
         double maxDisp = 0.0;
-        float invDt = 1.0f / dtSec;
+        float invDt = 1.0f / clampedDt;
 
         for (auto& pt : m_particles) {
             if (pt.isPinned || pt.invMass <= 0.0f) {
@@ -412,12 +442,16 @@ public:
 
     [[nodiscard]] Vector3 GetParticlePosition(uint32_t x, uint32_t y) const noexcept override {
         if (x >= m_w || y >= m_h) return {0.0f, 0.0f, 0.0f};
-        return m_particles[Index(x, y)].position;
+        const uint32_t idx = Index(x, y);
+        if (idx >= m_particles.size()) return {0.0f, 0.0f, 0.0f};
+        return m_particles[idx].position;
     }
 
     [[nodiscard]] Vector3 GetParticleNormal(uint32_t x, uint32_t y) const noexcept override {
         if (x >= m_w || y >= m_h) return {0.0f, 1.0f, 0.0f};
-        return m_particles[Index(x, y)].normal;
+        const uint32_t idx = Index(x, y);
+        if (idx >= m_particles.size()) return {0.0f, 1.0f, 0.0f};
+        return m_particles[idx].normal;
     }
 
     [[nodiscard]] ClothMetrics GetMetrics() const noexcept {

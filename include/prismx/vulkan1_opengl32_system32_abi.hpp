@@ -136,6 +136,9 @@ inline int32_t Export_vkEnumeratePhysicalDevices(
         *pPhysicalDeviceCount = 1u;
         return 0;
     }
+    if (*pPhysicalDeviceCount == 0u) {
+        return 5; // VK_INCOMPLETE (do not write out-of-bounds to pPhysicalDevices[0])
+    }
     static VkDispatchableObjectAbi s_physDev{VK_ICD_LOADER_MAGIC, 0x564B5044u, nullptr};
     auto* disp = static_cast<VkDispatchableObjectAbi*>(instance);
     uint32_t cnt = 1;
@@ -153,12 +156,9 @@ inline void Export_vkGetPhysicalDeviceProperties(
     void* physicalDevice,
     prismx::VkPhysicalDeviceProperties* pProperties)
 {
-    if (!pProperties) return;
-    prismx::VkPhysicalDevice pd = nullptr;
-    if (physicalDevice) {
-        pd = static_cast<prismx::VkPhysicalDevice>(
-            static_cast<VkDispatchableObjectAbi*>(physicalDevice)->prismHandle);
-    }
+    if (!physicalDevice || !pProperties) return;
+    prismx::VkPhysicalDevice pd = static_cast<prismx::VkPhysicalDevice>(
+        static_cast<VkDispatchableObjectAbi*>(physicalDevice)->prismHandle);
     prismx::vkGetPhysicalDeviceProperties(pd, pProperties);
     pProperties->apiVersion = VK_API_VERSION_1_3;
     pProperties->vendorID   = 0x10DEu;

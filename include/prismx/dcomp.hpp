@@ -460,24 +460,29 @@ public:
     }
 
     float Evaluate(double offset) const override {
+        if (!std::isfinite(offset)) return 0.0f;
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_segments.empty()) return 0.0f;
 
         float result = 0.0f;
         for (const auto& seg : m_segments) {
-            if (offset >= seg.beginOffset) {
+            if (std::isfinite(seg.beginOffset) && offset >= seg.beginOffset) {
                 double dt = offset - seg.beginOffset;
                 switch (seg.type) {
-                    case Segment::Type::Cubic:
-                        result = seg.c0 + seg.c1 * static_cast<float>(dt) +
-                                 seg.c2 * static_cast<float>(dt * dt) +
-                                 seg.c3 * static_cast<float>(dt * dt * dt);
+                    case Segment::Type::Cubic: {
+                        float v = seg.c0 + seg.c1 * static_cast<float>(dt) +
+                                  seg.c2 * static_cast<float>(dt * dt) +
+                                  seg.c3 * static_cast<float>(dt * dt * dt);
+                        result = std::isfinite(v) ? v : 0.0f;
                         break;
-                    case Segment::Type::Sinusoidal:
-                        result = seg.bias + seg.amplitude * std::sin(seg.frequency * static_cast<float>(dt) + seg.phase);
+                    }
+                    case Segment::Type::Sinusoidal: {
+                        float v = seg.bias + seg.amplitude * std::sin(seg.frequency * static_cast<float>(dt) + seg.phase);
+                        result = std::isfinite(v) ? v : 0.0f;
                         break;
+                    }
                     case Segment::Type::End:
-                        result = seg.endVal;
+                        result = std::isfinite(seg.endVal) ? seg.endVal : 0.0f;
                         break;
                     default:
                         break;
@@ -756,12 +761,19 @@ public:
         return count;
     }
 
-    int32_t SetLeft(float left) override { m_rect.left = static_cast<int32_t>(left); return 0; }
-    int32_t SetTop(float top) override { m_rect.top = static_cast<int32_t>(top); return 0; }
-    int32_t SetRight(float right) override { m_rect.right = static_cast<int32_t>(right); return 0; }
-    int32_t SetBottom(float bottom) override { m_rect.bottom = static_cast<int32_t>(bottom); return 0; }
-    int32_t SetTopLeftRadiusX(float radius) override { m_radiusX = radius; return 0; }
-    int32_t SetTopLeftRadiusY(float radius) override { m_radiusY = radius; return 0; }
+    static int32_t SafeFloatToI32(float v) noexcept {
+        if (!std::isfinite(v)) return 0;
+        if (v >= 2147483520.0f) return INT32_MAX;
+        if (v <= -2147483648.0f) return INT32_MIN;
+        return static_cast<int32_t>(v);
+    }
+
+    int32_t SetLeft(float left) override { m_rect.left = SafeFloatToI32(left); return 0; }
+    int32_t SetTop(float top) override { m_rect.top = SafeFloatToI32(top); return 0; }
+    int32_t SetRight(float right) override { m_rect.right = SafeFloatToI32(right); return 0; }
+    int32_t SetBottom(float bottom) override { m_rect.bottom = SafeFloatToI32(bottom); return 0; }
+    int32_t SetTopLeftRadiusX(float radius) override { m_radiusX = std::isfinite(radius) ? std::max(0.0f, radius) : 0.0f; return 0; }
+    int32_t SetTopLeftRadiusY(float radius) override { m_radiusY = std::isfinite(radius) ? std::max(0.0f, radius) : 0.0f; return 0; }
     const DCOMP_RECT& GetRect() const override { return m_rect; }
 };
 
@@ -781,7 +793,17 @@ private:
 public:
     MicaDCompositionSurfaceImpl(uint32_t width, uint32_t height, DXGI_FORMAT format, DXGI_ALPHA_MODE alphaMode)
         : m_width(width), m_height(height), m_format(format), m_alphaMode(alphaMode) {
-        m_pixels.resize(width * height * 4, 0);
+        constexpr uint64_t kMaxDCompBytes = 256ULL * 1024 * 1024;
+        uint64_t bytes = (width > 0 && height > 0 &&
+                          static_cast<uint64_t>(width) <= kMaxDCompBytes / 4ULL &&
+                          static_cast<uint64_t>(height) <= kMaxDCompBytes / (static_cast<uint64_t>(width) * 4ULL))
+            ? (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL)
+            : 0ULL;
+        if (bytes == 0ULL && (width > 0 && height > 0)) {
+            m_width = 0;
+            m_height = 0;
+        }
+        m_pixels.resize(static_cast<size_t>(bytes), 0);
     }
 
     int32_t QueryInterface(const IID& riid, void** ppv) override {
@@ -840,9 +862,15 @@ public:
     bool IsDrawing() const { return m_isDrawing; }
 
     int32_t Resize(uint32_t width, uint32_t height) override {
+        constexpr uint64_t kMaxDCompBytes = 256ULL * 1024 * 1024;
+        if (width > 0 && height > 0 &&
+            (static_cast<uint64_t>(width) > kMaxDCompBytes / 4ULL ||
+             static_cast<uint64_t>(height) > kMaxDCompBytes / (static_cast<uint64_t>(width) * 4ULL))) {
+            return E_OUTOFMEMORY;
+        }
         m_width = width;
         m_height = height;
-        m_pixels.resize(width * height * 4, 0);
+        m_pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u, 0);
         return 0;
     }
 
@@ -944,7 +972,7 @@ public:
     }
 
     int32_t SetOpacity(float opacity) override {
-        m_opacity = std::clamp(opacity, 0.0f, 1.0f);
+        m_opacity = std::isfinite(opacity) ? std::clamp(opacity, 0.0f, 1.0f) : 0.0f;
         m_animOpacity.Reset();
         return 0;
     }
@@ -1258,8 +1286,8 @@ public:
     IUnknown* GetRenderingDevice() const { return m_pRenderingDevice.Get(); }
 
 private:
-    void CompositeVisualTree(IDCompositionVisual* visual, float parentX, float parentY, float parentOpacity) {
-        if (!visual) return;
+    void CompositeVisualTree(IDCompositionVisual* visual, float parentX, float parentY, float parentOpacity, uint32_t depth = 0) {
+        if (!visual || depth > 256u) return;
 
         float x = parentX + visual->GetOffsetX();
         float y = parentY + visual->GetOffsetY();
@@ -1276,7 +1304,7 @@ private:
 
         // Composite children in order
         for (auto* child : visual->GetChildren()) {
-            CompositeVisualTree(child, x, y, opacity);
+            CompositeVisualTree(child, x, y, opacity, depth + 1u);
         }
     }
 };

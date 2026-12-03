@@ -75,8 +75,9 @@ struct Point2D {
     float LengthSquared() const noexcept { return x * x + y * y; }
 
     Point2D Normalized() const noexcept {
+        if (!std::isfinite(x) || !std::isfinite(y)) return { 0.0f, 0.0f };
         float len = Length();
-        return (len > 1e-6f) ? Point2D{ x / len, y / len } : Point2D{ 0.0f, 0.0f };
+        return (std::isfinite(len) && len > 1e-6f) ? Point2D{ x / len, y / len } : Point2D{ 0.0f, 0.0f };
     }
 
     Point2D Perpendicular() const noexcept { return { -y, x }; }
@@ -181,9 +182,15 @@ struct Matrix3x2F {
     }
 
     Matrix3x2F Invert() const noexcept {
+        if (!std::isfinite(m11) || !std::isfinite(m12) ||
+            !std::isfinite(m21) || !std::isfinite(m22) ||
+            !std::isfinite(dx)  || !std::isfinite(dy)) {
+            return Identity();
+        }
         float det = Determinant();
-        if (std::abs(det) < 1e-6f) return Identity();
+        if (!std::isfinite(det) || std::abs(det) < 1e-6f) return Identity();
         float invDet = 1.0f / det;
+        if (!std::isfinite(invDet)) return Identity();
         return {
             m22 * invDet, -m12 * invDet,
             -m21 * invDet, m11 * invDet,

@@ -135,28 +135,33 @@ public:
     }
 
     ComPtr& operator=(const ComPtr& other) noexcept {
-        if (this != &other) {
-            Reset();
-            m_ptr = other.m_ptr;
-            if (m_ptr) m_ptr->AddRef();
+        if (m_ptr != other.m_ptr) {
+            T* incoming = other.m_ptr;
+            if (incoming) incoming->AddRef();
+            T* old = m_ptr;
+            m_ptr = incoming;
+            if (old) old->Release();
         }
         return *this;
     }
 
     ComPtr& operator=(T* other) noexcept {
         if (m_ptr != other) {
-            Reset();
+            if (other) other->AddRef();
+            T* old = m_ptr;
             m_ptr = other;
-            if (m_ptr) m_ptr->AddRef();
+            if (old) old->Release();
         }
         return *this;
     }
 
     ComPtr& operator=(ComPtr&& other) noexcept {
         if (this != &other) {
-            Reset();
-            m_ptr = other.m_ptr;
+            T* incoming = other.m_ptr;
             other.m_ptr = nullptr;
+            T* old = m_ptr;
+            m_ptr = incoming;
+            if (old) old->Release();
         }
         return *this;
     }
@@ -194,8 +199,10 @@ public:
     }
 
     void Attach(T* ptr) noexcept {
-        Reset();
-        m_ptr = ptr;
+        if (m_ptr != ptr) {
+            Reset();
+            m_ptr = ptr;
+        }
     }
 
     explicit operator bool() const noexcept { return m_ptr != nullptr; }

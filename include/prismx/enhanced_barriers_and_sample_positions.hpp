@@ -6519,10 +6519,10 @@ public:
     // ID3D12GraphicsCommandList1
     void SetSamplePositions(uint32_t NumSamplesPerPixel, uint32_t NumPixels, const D3D12_SAMPLE_POSITION* pSamplePositions) override {
         m_samplesPerPixel = NumSamplesPerPixel;
-        uint32_t total = NumSamplesPerPixel * NumPixels;
         m_samplePositions.clear();
-        if (pSamplePositions && total > 0) {
-            m_samplePositions.assign(pSamplePositions, pSamplePositions + total);
+        uint64_t total64 = static_cast<uint64_t>(NumSamplesPerPixel) * static_cast<uint64_t>(NumPixels);
+        if (pSamplePositions && total64 > 0 && total64 <= 4096u) {
+            m_samplePositions.assign(pSamplePositions, pSamplePositions + static_cast<size_t>(total64));
         }
     }
 
@@ -6556,13 +6556,16 @@ public:
             const auto& g = pBarrierGroups[i];
             RecordedBarrierGroup rbg;
             rbg.type = g.Type;
-            rbg.count = g.NumBarriers;
-            if (g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.pGlobalBarriers) {
+            rbg.count = 0;
+            if (g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.pGlobalBarriers && g.NumBarriers > 0) {
                 rbg.globals.assign(g.pGlobalBarriers, g.pGlobalBarriers + g.NumBarriers);
-            } else if (g.Type == D3D12_BARRIER_TYPE_BUFFER && g.pBufferBarriers) {
+                rbg.count = g.NumBarriers;
+            } else if (g.Type == D3D12_BARRIER_TYPE_BUFFER && g.pBufferBarriers && g.NumBarriers > 0) {
                 rbg.buffers.assign(g.pBufferBarriers, g.pBufferBarriers + g.NumBarriers);
-            } else if (g.Type == D3D12_BARRIER_TYPE_TEXTURE && g.pTextureBarriers) {
+                rbg.count = g.NumBarriers;
+            } else if (g.Type == D3D12_BARRIER_TYPE_TEXTURE && g.pTextureBarriers && g.NumBarriers > 0) {
                 rbg.textures.assign(g.pTextureBarriers, g.pTextureBarriers + g.NumBarriers);
+                rbg.count = g.NumBarriers;
             }
             m_recordedBarriers.push_back(std::move(rbg));
         }

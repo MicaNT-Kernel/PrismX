@@ -52,8 +52,9 @@ struct Point2D {
         return std::sqrt(x * x + y * y);
     }
     [[nodiscard]] Point2D Normalized() const noexcept {
+        if (!std::isfinite(x) || !std::isfinite(y)) return Point2D{ 0.0f, 0.0f };
         float len = Length();
-        return (len > 0.00001f) ? Point2D{ x / len, y / len } : Point2D{ 0.0f, 0.0f };
+        return (std::isfinite(len) && len > 0.00001f) ? Point2D{ x / len, y / len } : Point2D{ 0.0f, 0.0f };
     }
 };
 
@@ -187,16 +188,29 @@ public:
         RealizedGeometryMesh mesh{};
         if (m_flattenedPoints.size() < 3) return mesh;
 
-        // Bounding box calculation
-        float minX = m_flattenedPoints[0].x, maxX = m_flattenedPoints[0].x;
-        float minY = m_flattenedPoints[0].y, maxY = m_flattenedPoints[0].y;
+        // Bounding box calculation (NaN/Inf/range-safe)
+        auto safeFloatToI32 = [](float v) noexcept -> int32_t {
+            if (!std::isfinite(v)) return 0;
+            if (v >= 2147483520.0f) return INT32_MAX;
+            if (v <= -2147483648.0f) return INT32_MIN;
+            return static_cast<int32_t>(v);
+        };
+        bool hasFinite = false;
+        float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
         for (const auto& pt : m_flattenedPoints) {
-            minX = std::min(minX, pt.x); maxX = std::max(maxX, pt.x);
-            minY = std::min(minY, pt.y); maxY = std::max(maxY, pt.y);
+            if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) continue;
+            if (!hasFinite) {
+                minX = maxX = pt.x;
+                minY = maxY = pt.y;
+                hasFinite = true;
+            } else {
+                minX = std::min(minX, pt.x); maxX = std::max(maxX, pt.x);
+                minY = std::min(minY, pt.y); maxY = std::max(maxY, pt.y);
+            }
         }
         mesh.Bounds = {
-            static_cast<int32_t>(minX), static_cast<int32_t>(minY),
-            static_cast<int32_t>(maxX), static_cast<int32_t>(maxY)
+            safeFloatToI32(minX), safeFloatToI32(minY),
+            safeFloatToI32(maxX), safeFloatToI32(maxY)
         };
 
         // Triangulate polygon (Convex/Monotone fan for base realization)
@@ -264,7 +278,7 @@ public:
         if (brush.Stops.empty()) return { 0.0f, 0.0f, 0.0f, 1.0f };
         if (brush.Stops.size() == 1) return brush.Stops[0].Color;
 
-        t = std::clamp(t, 0.0f, 1.0f);
+        t = std::isfinite(t) ? std::clamp(t, 0.0f, 1.0f) : 0.0f;
 
         for (size_t i = 0; i + 1 < brush.Stops.size(); ++i) {
             if (t >= brush.Stops[i].Position && t <= brush.Stops[i + 1].Position) {
@@ -297,6 +311,12 @@ private:
     // Recursive De Casteljau subdivision checking chord distance vs flattening tolerance
     void SubdivideCubicBezier(
         const Point2D& p0, const Point2D& p1, const Point2D& p2, const Point2D& p3, int depth) {
+        if (!std::isfinite(p0.x) || !std::isfinite(p0.y) ||
+            !std::isfinite(p1.x) || !std::isfinite(p1.y) ||
+            !std::isfinite(p2.x) || !std::isfinite(p2.y) ||
+            !std::isfinite(p3.x) || !std::isfinite(p3.y)) {
+            return;
+        }
         m_telemetry.BezierSubdivisions++;
 
         // Distance from control points to chord line p0-p3

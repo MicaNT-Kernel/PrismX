@@ -34,6 +34,7 @@
 #include <chrono>
 #include <mutex>
 #include <cstring>
+#include <cmath>
 #include <algorithm>
 #include <functional>
 
@@ -585,11 +586,14 @@ private:
 public:
     Prism3D12ResourceImpl(ID3D12Device* pDev, const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state)
         : m_pDevice(pDev), m_desc(desc), m_currentState(state) {
-        size_t allocSize = 0;
+        constexpr uint64_t kMaxResourceBytes = 256ULL * 1024 * 1024;
+        uint64_t allocSize = 0;
         if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            allocSize = static_cast<size_t>(desc.Width);
+            if (desc.Width <= kMaxResourceBytes) {
+                allocSize = desc.Width;
+            }
         } else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-            size_t bpp = 4;
+            uint64_t bpp = 4;
             switch (desc.Format) {
                 case DXGI_FORMAT_R32G32B32A32_TYPELESS:
                 case DXGI_FORMAT_R32G32B32A32_FLOAT: bpp = 16; break;
@@ -600,10 +604,14 @@ public:
                 case DXGI_FORMAT_R16_UINT:           bpp = 2;  break;
                 default:                             bpp = 4;  break;
             }
-            allocSize = static_cast<size_t>(desc.Width) * desc.Height * bpp;
+            if (desc.Width > 0 && desc.Height > 0 &&
+                desc.Width <= kMaxResourceBytes / bpp &&
+                desc.Height <= kMaxResourceBytes / (desc.Width * bpp)) {
+                allocSize = desc.Width * static_cast<uint64_t>(desc.Height) * bpp;
+            }
         }
         if (allocSize > 0) {
-            m_memory.resize(allocSize, 0);
+            m_memory.resize(static_cast<size_t>(allocSize), 0);
             m_gpuVirtualAddress = reinterpret_cast<uint64_t>(m_memory.data());
         }
     }
@@ -778,10 +786,15 @@ public:
         auto* res = dynamic_cast<Prism3D12ResourceImpl*>(entry->pResource);
         if (!res || !res->GetData() || res->GetSize() < 4) return;
 
-        uint8_t r = static_cast<uint8_t>(std::clamp(colorRGBA[0] * 255.0f, 0.0f, 255.0f));
-        uint8_t g = static_cast<uint8_t>(std::clamp(colorRGBA[1] * 255.0f, 0.0f, 255.0f));
-        uint8_t b = static_cast<uint8_t>(std::clamp(colorRGBA[2] * 255.0f, 0.0f, 255.0f));
-        uint8_t a = static_cast<uint8_t>(std::clamp(colorRGBA[3] * 255.0f, 0.0f, 255.0f));
+        auto floatToU8Safe = [](float v) noexcept -> uint8_t {
+            if (!std::isfinite(v) || v <= 0.0f) return 0u;
+            if (v >= 1.0f) return 255u;
+            return static_cast<uint8_t>(std::clamp(v * 255.0f, 0.0f, 255.0f));
+        };
+        uint8_t r = floatToU8Safe(colorRGBA[0]);
+        uint8_t g = floatToU8Safe(colorRGBA[1]);
+        uint8_t b = floatToU8Safe(colorRGBA[2]);
+        uint8_t a = floatToU8Safe(colorRGBA[3]);
 
         DXGI_FORMAT fmt = entry->format;
         if (fmt == DXGI_FORMAT_UNKNOWN) fmt = res->GetDesc().Format;
@@ -825,7 +838,8 @@ public:
 
         size_t count = res->GetSize() / sizeof(uint32_t);
         if (fmt == DXGI_FORMAT_D24_UNORM_S8_UINT) {
-            uint32_t d24 = static_cast<uint32_t>(std::clamp(depth, 0.0f, 1.0f) * 16777215.0f + 0.5f);
+            float safeDepth = std::isfinite(depth) ? std::clamp(depth, 0.0f, 1.0f) : 1.0f;
+            uint32_t d24 = static_cast<uint32_t>(safeDepth * 16777215.0f + 0.5f);
             uint32_t packed = (d24 << 8) | static_cast<uint32_t>(stencil);
             auto* p32 = reinterpret_cast<uint32_t*>(res->GetData());
             for (size_t i = 0; i < count; ++i) {
@@ -1097,6 +1111,7 @@ public:
     }
 
     int32_t Reset(ID3D12CommandAllocator* pAllocator, ID3D12PipelineState* pInitialState) override {
+        if (!pAllocator) return E_INVALIDARG;
         m_pAllocator = pAllocator;
         m_commands.clear();
         ResetPipelineState(pInitialState);
@@ -1407,9 +1422,9 @@ public:
         return 0;
     }
 
-    int32_t CreateCommandList(uint32_t, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* pAlloc, ID3D12PipelineState*, const IID&, void** ppCommandList) override {
+    int32_t CreateCommandList(uint32_t, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* pAlloc, ID3D12PipelineState* pInitialState, const IID&, void** ppCommandList) override {
         if (!pAlloc || !ppCommandList) return -1;
-        *ppCommandList = new Prism3D12GraphicsCommandListImpl(this, type, pAlloc);
+        *ppCommandList = new Prism3D12GraphicsCommandListImpl(this, type, pAlloc, pInitialState);
         return 0;
     }
 
@@ -1421,12 +1436,36 @@ public:
 
     int32_t CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC* pDescriptorHeapDesc, const IID&, void** ppvHeap) override {
         if (!pDescriptorHeapDesc || !ppvHeap) return -1;
+        if (pDescriptorHeapDesc->NumDescriptors > 1048576u) return E_OUTOFMEMORY;
         *ppvHeap = new Prism3D12DescriptorHeapImpl(this, *pDescriptorHeapDesc);
         return 0;
     }
 
     int32_t CreateCommittedResource(const D3D12_HEAP_PROPERTIES*, uint32_t, const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialResourceState, const void*, const IID&, void** ppvResource) override {
         if (!pDesc || !ppvResource) return -1;
+        constexpr uint64_t kMaxResourceBytes = 256ULL * 1024 * 1024;
+        if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && pDesc->Width > kMaxResourceBytes) {
+            *ppvResource = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && pDesc->Width > 0 && pDesc->Height > 0) {
+            uint64_t bpp = 4;
+            switch (pDesc->Format) {
+                case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+                case DXGI_FORMAT_R32G32B32A32_FLOAT: bpp = 16; break;
+                case DXGI_FORMAT_R32G32B32_FLOAT:    bpp = 12; break;
+                case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                case DXGI_FORMAT_R16G16B16A16_UNORM:
+                case DXGI_FORMAT_R32G32_FLOAT:       bpp = 8;  break;
+                case DXGI_FORMAT_R16_UINT:           bpp = 2;  break;
+                default:                             bpp = 4;  break;
+            }
+            if (pDesc->Width > kMaxResourceBytes / bpp ||
+                pDesc->Height > kMaxResourceBytes / (pDesc->Width * bpp)) {
+                *ppvResource = nullptr;
+                return E_OUTOFMEMORY;
+            }
+        }
         *ppvResource = new Prism3D12ResourceImpl(this, *pDesc, InitialResourceState);
         return 0;
     }

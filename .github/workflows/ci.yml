@@ -47,6 +47,12 @@ jobs:
           g++-13 -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
             -O2 -msse2 -DPRISMX_RT_NO_SIMD -Iinclude -Wall -Wextra -Wpedantic -Werror \
             -c tests/test_prismx_simd_parity.cpp -o /tmp/gcc_parity_nosimd.o
+          g++-13 -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -O2 -msse2 -Iinclude -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_wave11_simd_parity.cpp -o /tmp/gcc_w11_parity_sse2.o
+          g++-13 -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -O2 -msse2 -DPRISMX_RT_NO_SIMD -Iinclude -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_wave11_simd_parity.cpp -o /tmp/gcc_w11_parity_nosimd.o
 
       - name: Setup Ninja on Windows
         if: matrix.os == 'windows-latest'
@@ -92,6 +98,12 @@ jobs:
           clang++ -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
             -target x86_64-unknown-none-elf -DPRISMX_RT_NO_SIMD -Iinclude -O2 -Wall -Wextra -Wpedantic -Werror \
             -c tests/test_prismx_simd_parity.cpp -o /tmp/parity_nosimd.o
+          clang++ -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -target x86_64-unknown-none-elf -Iinclude -O2 -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_wave11_simd_parity.cpp -o /tmp/w11_parity_sse2.o
+          clang++ -std=c++23 -ffreestanding -fno-exceptions -fno-rtti -nostdinc++ \
+            -target x86_64-unknown-none-elf -DPRISMX_RT_NO_SIMD -Iinclude -O2 -Wall -Wextra -Wpedantic -Werror \
+            -c tests/test_prismx_wave11_simd_parity.cpp -o /tmp/w11_parity_nosimd.o
 
       - name: Configure CMake (ASan + UBSan)
         run: |

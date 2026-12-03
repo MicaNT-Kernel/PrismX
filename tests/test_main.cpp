@@ -4492,29 +4492,30 @@ int Test_PrismX_Official_D3D12_Options17_And_ManualWriteTrackingResource() {
     PRISMX_ASSERT(opts17.InvertedDepthRangesSupported == 1);
 
     // 2. Instantiate and QueryInterface ID3D12ManualWriteTrackingResource
-    Prism3D12ManualWriteTrackingResourceImpl res;
+    ComPtr<Prism3D12ManualWriteTrackingResourceImpl> res;
+    res.Attach(new Prism3D12ManualWriteTrackingResourceImpl());
     ID3D12ManualWriteTrackingResource* pTrack = nullptr;
-    hr = res.QueryInterface(OFFICIAL_IID_ID3D12ManualWriteTrackingResource, reinterpret_cast<void**>(&pTrack));
+    hr = res->QueryInterface(OFFICIAL_IID_ID3D12ManualWriteTrackingResource, reinterpret_cast<void**>(&pTrack));
     PRISMX_ASSERT(SUCCEEDED(hr) && pTrack != nullptr);
 
     // 3. TrackWrite with specified range
     D3D12_RANGE range1{ 0x1000, 0x2000 };
     pTrack->TrackWrite(0, &range1);
-    PRISMX_ASSERT(res.GetTrackedWrites().size() == 1);
-    PRISMX_ASSERT(res.GetTrackedWrites()[0].Subresource == 0);
-    PRISMX_ASSERT(res.GetTrackedWrites()[0].Begin == 0x1000);
-    PRISMX_ASSERT(res.GetTrackedWrites()[0].End == 0x2000);
+    PRISMX_ASSERT(res->GetTrackedWrites().size() == 1);
+    PRISMX_ASSERT(res->GetTrackedWrites()[0].Subresource == 0);
+    PRISMX_ASSERT(res->GetTrackedWrites()[0].Begin == 0x1000);
+    PRISMX_ASSERT(res->GetTrackedWrites()[0].End == 0x2000);
 
     // 4. TrackWrite with nullptr range (entire subresource)
     pTrack->TrackWrite(1, nullptr);
-    PRISMX_ASSERT(res.GetTrackedWrites().size() == 2);
-    PRISMX_ASSERT(res.GetTrackedWrites()[1].Subresource == 1);
-    PRISMX_ASSERT(res.GetTrackedWrites()[1].Begin == 0);
-    PRISMX_ASSERT(res.GetTrackedWrites()[1].End == 0xFFFFFFFF);
+    PRISMX_ASSERT(res->GetTrackedWrites().size() == 2);
+    PRISMX_ASSERT(res->GetTrackedWrites()[1].Subresource == 1);
+    PRISMX_ASSERT(res->GetTrackedWrites()[1].Begin == 0);
+    PRISMX_ASSERT(res->GetTrackedWrites()[1].End == 0xFFFFFFFF);
 
     // 5. ClearTrackedWrites
-    res.ClearTrackedWrites();
-    PRISMX_ASSERT(res.GetTrackedWrites().empty());
+    res->ClearTrackedWrites();
+    PRISMX_ASSERT(res->GetTrackedWrites().empty());
 
     pTrack->Release();
 
@@ -4557,9 +4558,10 @@ int Test_PrismX_Official_D3D12_CommandList4_And_Options18_19() {
     PRISMX_ASSERT(opts19.ComputeOnlyCustomHeapSupported == 1);
 
     // 3. QueryInterface for ID3D12GraphicsCommandList4
-    Prism3D12GraphicsCommandListRaytracingImpl cmdList(nullptr, D3D12_COMMAND_LIST_TYPE_DIRECT, nullptr);
+    ComPtr<Prism3D12GraphicsCommandListRaytracingImpl> cmdList;
+    cmdList.Attach(new Prism3D12GraphicsCommandListRaytracingImpl(nullptr, D3D12_COMMAND_LIST_TYPE_DIRECT, nullptr));
     ID3D12GraphicsCommandList4* pCmdList4 = nullptr;
-    hr = cmdList.QueryInterface(OFFICIAL_IID_ID3D12GraphicsCommandList4, reinterpret_cast<void**>(&pCmdList4));
+    hr = cmdList->QueryInterface(OFFICIAL_IID_ID3D12GraphicsCommandList4, reinterpret_cast<void**>(&pCmdList4));
     PRISMX_ASSERT(SUCCEEDED(hr) && pCmdList4 != nullptr);
 
     // 4. Test BuildRaytracingAccelerationStructure
@@ -4568,24 +4570,23 @@ int Test_PrismX_Official_D3D12_CommandList4_And_Options18_19() {
     buildDesc.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
     buildDesc.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
     pCmdList4->BuildRaytracingAccelerationStructure(&buildDesc, 0, nullptr);
-    PRISMX_ASSERT(cmdList.getTlasBuilds() == 1);
+    PRISMX_ASSERT(cmdList->getTlasBuilds() == 1);
 
     // 5. Test CopyRaytracingAccelerationStructure
     pCmdList4->CopyRaytracingAccelerationStructure(0x200000, 0x100000, 1);
-    PRISMX_ASSERT(cmdList.getAsCopies() == 1);
+    PRISMX_ASSERT(cmdList->getAsCopies() == 1);
 
-    // 6. Test SetPipelineState1
     // 6. Test SetPipelineState1
     auto* so = new Prism3D12StateObjectImpl(nullptr);
     pCmdList4->SetPipelineState1(so);
-    PRISMX_ASSERT(cmdList.getStateObject() == so);
+    PRISMX_ASSERT(cmdList->getStateObject() == so);
     so->Release();
 
     // 7. Test Reset clears raytracing counters
-    cmdList.resetRaytracingStats();
-    PRISMX_ASSERT(cmdList.getTlasBuilds() == 0);
-    PRISMX_ASSERT(cmdList.getAsCopies() == 0);
-    PRISMX_ASSERT(cmdList.getStateObject() == nullptr);
+    cmdList->resetRaytracingStats();
+    PRISMX_ASSERT(cmdList->getTlasBuilds() == 0);
+    PRISMX_ASSERT(cmdList->getAsCopies() == 0);
+    PRISMX_ASSERT(cmdList->getStateObject() == nullptr);
 
     pCmdList4->Release();
 
@@ -4607,16 +4608,17 @@ int Test_PrismX_Official_D3D12_CommandList5_And_Options20() {
     PRISMX_ASSERT(opts20.SampleLocationsTier == 2); // Tier 2
 
     // 2. Instantiate Prism3D12GraphicsCommandListRaytracingImpl
-    Prism3D12GraphicsCommandListRaytracingImpl cmdList(nullptr, D3D12_COMMAND_LIST_TYPE_DIRECT, nullptr);
+    ComPtr<Prism3D12GraphicsCommandListRaytracingImpl> cmdList;
+    cmdList.Attach(new Prism3D12GraphicsCommandListRaytracingImpl(nullptr, D3D12_COMMAND_LIST_TYPE_DIRECT, nullptr));
 
     // 3. QueryInterface for IID_ID3D12GraphicsCommandList5 and OFFICIAL_IID_ID3D12GraphicsCommandList5
     ID3D12GraphicsCommandList5* pCmdList5 = nullptr;
-    hr = cmdList.QueryInterface(IID_ID3D12GraphicsCommandList5, reinterpret_cast<void**>(&pCmdList5));
+    hr = cmdList->QueryInterface(IID_ID3D12GraphicsCommandList5, reinterpret_cast<void**>(&pCmdList5));
     PRISMX_ASSERT(SUCCEEDED(hr));
     PRISMX_ASSERT(pCmdList5 != nullptr);
 
     ID3D12GraphicsCommandList5* pOfficial5 = nullptr;
-    hr = cmdList.QueryInterface(OFFICIAL_IID_ID3D12GraphicsCommandList5, reinterpret_cast<void**>(&pOfficial5));
+    hr = cmdList->QueryInterface(OFFICIAL_IID_ID3D12GraphicsCommandList5, reinterpret_cast<void**>(&pOfficial5));
     PRISMX_ASSERT(SUCCEEDED(hr));
     PRISMX_ASSERT(pOfficial5 != nullptr);
     pOfficial5->Release();
@@ -4624,23 +4626,23 @@ int Test_PrismX_Official_D3D12_CommandList5_And_Options20() {
     // 4. Test RSSetShadingRate
     uint32_t combiners[2] = { 1, 2 };
     pCmdList5->RSSetShadingRate(4, combiners);
-    PRISMX_ASSERT(cmdList.getShadingRate() == 4);
-    PRISMX_ASSERT(cmdList.getShadingRateCombiners()[0] == 1);
-    PRISMX_ASSERT(cmdList.getShadingRateCombiners()[1] == 2);
-    PRISMX_ASSERT(cmdList.getShadingRateCalls() == 1);
+    PRISMX_ASSERT(cmdList->getShadingRate() == 4);
+    PRISMX_ASSERT(cmdList->getShadingRateCombiners()[0] == 1);
+    PRISMX_ASSERT(cmdList->getShadingRateCombiners()[1] == 2);
+    PRISMX_ASSERT(cmdList->getShadingRateCalls() == 1);
 
     // 5. Test RSSetShadingRateImage
     auto* mockImage = reinterpret_cast<ID3D12Resource*>(0x12345678);
     pCmdList5->RSSetShadingRateImage(mockImage);
-    PRISMX_ASSERT(cmdList.getShadingRateImage() == mockImage);
-    PRISMX_ASSERT(cmdList.getShadingRateImageCalls() == 1);
+    PRISMX_ASSERT(cmdList->getShadingRateImage() == mockImage);
+    PRISMX_ASSERT(cmdList->getShadingRateImageCalls() == 1);
 
     // 6. Test resetRaytracingStats clears VRS state
-    cmdList.resetRaytracingStats();
-    PRISMX_ASSERT(cmdList.getShadingRate() == 0);
-    PRISMX_ASSERT(cmdList.getShadingRateImage() == nullptr);
-    PRISMX_ASSERT(cmdList.getShadingRateCalls() == 0);
-    PRISMX_ASSERT(cmdList.getShadingRateImageCalls() == 0);
+    cmdList->resetRaytracingStats();
+    PRISMX_ASSERT(cmdList->getShadingRate() == 0);
+    PRISMX_ASSERT(cmdList->getShadingRateImage() == nullptr);
+    PRISMX_ASSERT(cmdList->getShadingRateCalls() == 0);
+    PRISMX_ASSERT(cmdList->getShadingRateImageCalls() == 0);
 
     pCmdList5->Release();
 
@@ -4663,31 +4665,32 @@ int Test_PrismX_Official_D3D12_CommandList6_And_Options21() {
     PRISMX_ASSERT(opts21.ExtendedCommandInfoSupported == 1);
 
     // 2. Instantiate Prism3D12GraphicsCommandListRaytracingImpl
-    Prism3D12GraphicsCommandListRaytracingImpl cmdList(nullptr, D3D12_COMMAND_LIST_TYPE_DIRECT, nullptr);
+    ComPtr<Prism3D12GraphicsCommandListRaytracingImpl> cmdList;
+    cmdList.Attach(new Prism3D12GraphicsCommandListRaytracingImpl(nullptr, D3D12_COMMAND_LIST_TYPE_DIRECT, nullptr));
 
     // 3. QueryInterface for IID_ID3D12GraphicsCommandList6 and OFFICIAL_IID_ID3D12GraphicsCommandList6
     ID3D12GraphicsCommandList6* pCmdList6 = nullptr;
-    hr = cmdList.QueryInterface(IID_ID3D12GraphicsCommandList6, reinterpret_cast<void**>(&pCmdList6));
+    hr = cmdList->QueryInterface(IID_ID3D12GraphicsCommandList6, reinterpret_cast<void**>(&pCmdList6));
     PRISMX_ASSERT(SUCCEEDED(hr));
     PRISMX_ASSERT(pCmdList6 != nullptr);
 
     ID3D12GraphicsCommandList6* pOfficial6 = nullptr;
-    hr = cmdList.QueryInterface(OFFICIAL_IID_ID3D12GraphicsCommandList6, reinterpret_cast<void**>(&pOfficial6));
+    hr = cmdList->QueryInterface(OFFICIAL_IID_ID3D12GraphicsCommandList6, reinterpret_cast<void**>(&pOfficial6));
     PRISMX_ASSERT(SUCCEEDED(hr));
     PRISMX_ASSERT(pOfficial6 != nullptr);
     pOfficial6->Release();
 
     // 4. Test DispatchMesh
-    PRISMX_ASSERT(cmdList.getMeshDispatches() == 0);
-    PRISMX_ASSERT(cmdList.getMeshAmplifiedPrimitives() == 0);
+    PRISMX_ASSERT(cmdList->getMeshDispatches() == 0);
+    PRISMX_ASSERT(cmdList->getMeshAmplifiedPrimitives() == 0);
 
     pCmdList6->DispatchMesh(4, 2, 1);
-    PRISMX_ASSERT(cmdList.getMeshDispatches() == 1);
-    PRISMX_ASSERT(cmdList.getMeshAmplifiedPrimitives() == 512);
+    PRISMX_ASSERT(cmdList->getMeshDispatches() == 1);
+    PRISMX_ASSERT(cmdList->getMeshAmplifiedPrimitives() == 512);
 
     pCmdList6->DispatchMesh(1, 1, 1);
-    PRISMX_ASSERT(cmdList.getMeshDispatches() == 2);
-    PRISMX_ASSERT(cmdList.getMeshAmplifiedPrimitives() == 576);
+    PRISMX_ASSERT(cmdList->getMeshDispatches() == 2);
+    PRISMX_ASSERT(cmdList->getMeshAmplifiedPrimitives() == 576);
 
     pCmdList6->Release();
 
