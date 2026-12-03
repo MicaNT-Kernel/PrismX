@@ -64,12 +64,10 @@ struct Vector3 {
     }
 
     [[nodiscard]] Vector3 normalize() const noexcept {
-        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-            return {0.0f, 0.0f, 1.0f};
-        }
-        float len = length();
-        if (!std::isfinite(len) || len < 1e-6f) return {0.0f, 0.0f, 1.0f};
-        return {x / len, y / len, z / len};
+        float lenSq = lengthSquared();
+        if (!(lenSq >= 1e-12f) || lenSq > 1e36f) return {0.0f, 0.0f, 1.0f};
+        float invLen = 1.0f / std::sqrt(lenSq);
+        return {x * invLen, y * invLen, z * invLen};
     }
 
     [[nodiscard]] constexpr float dot(const Vector3& o) const noexcept {
@@ -351,6 +349,8 @@ public:
         }
 
         // 2. Position-Based Dynamics (PBD) Constraint Projections
+        const float rObstacle = p.obstacleRadiusM;
+        const float rObstacleSq = rObstacle * rObstacle;
         for (uint32_t iter = 0; iter < p.solverIterations; ++iter) {
             for (const auto& c : m_constraints) {
                 auto& p1 = m_particles[c.p1];
@@ -362,25 +362,25 @@ public:
                 if (wSum <= 1e-6f) continue;
 
                 Vector3 delta = p1.position - p2.position;
-                float currentLen = delta.length();
-                if (!std::isfinite(currentLen) || currentLen < 1e-6f) continue;
+                float lenSq = delta.lengthSquared();
+                if (!(lenSq >= 1e-12f) || lenSq > 1e24f) continue;
 
-                float diff = (currentLen - c.restLength) / currentLen;
-                Vector3 corr = delta * diff;
+                float currentLen = std::sqrt(lenSq);
+                float scale = ((currentLen - c.restLength) / (currentLen * wSum));
+                Vector3 corr = delta * scale;
 
-                p1.position = p1.position - (corr * (w1 / wSum));
-                p2.position = p2.position + (corr * (w2 / wSum));
+                p1.position = p1.position - (corr * w1);
+                p2.position = p2.position + (corr * w2);
 
                 m_metrics.totalConstraintProjections++;
             }
 
-            // 3. Spherical Obstacle Collision Resolution
-            float rObstacle = p.obstacleRadiusM;
+            // 3. Spherical Obstacle Collision Resolution (fast distSq early-out avoids unnecessary sqrt)
             for (auto& pt : m_particles) {
                 if (pt.isPinned) continue;
                 Vector3 diff = pt.position - p.obstacleCenter;
-                float dist = diff.length();
-                if (std::isfinite(dist) && dist < rObstacle) {
+                float distSq = diff.lengthSquared();
+                if (distSq < rObstacleSq) {
                     Vector3 normal = diff.normalize();
                     pt.position = p.obstacleCenter + (normal * rObstacle);
                     m_metrics.totalObstacleCollisions++;
